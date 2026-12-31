@@ -22,6 +22,12 @@ import type {
   Wire,
 } from '../types/circuit';
 import { normalizeAngle, snapToGrid } from '../utils/geometry';
+import {
+  auditCircuitWiring,
+  formatPinEndpoint,
+  formatWireEndpoints,
+  validateNewWire,
+} from '../utils/wiringRules';
 
 const MAX_HISTORY = 100;
 
@@ -39,7 +45,7 @@ export function getPersistenceBackend(): PersistenceBackend {
 }
 
 export interface StatusBanner {
-  type: 'info' | 'success' | 'error';
+  type: 'info' | 'success' | 'warning' | 'error';
   text: string;
 }
 
@@ -79,6 +85,8 @@ export interface CircuitStudioState {
   pendingAutosave: AutosaveSnapshot | null;
   lastAutosavedAt: string | null;
   editRevision: number;
+  savedRevision: number;
+  currentFilePath: string | null;
 
   // DC + Arduino MCU Simulation (Stages 2 & 3)
   simulationRunning: boolean;
@@ -176,7 +184,9 @@ export interface CircuitStudioState {
     components: ComponentDefinition[];
     assets: AssetBinary[];
     replaceLibrary?: boolean;
+    filePath?: string | null;
   }) => void;
+  markProjectSaved: (filePath?: string | null) => void;
   newProject: () => void;
   loadStarterDemo: () => void;
 }
@@ -278,10 +288,10 @@ function makeStarterCircuit(): CircuitData {
       {
         id: 'wire-3',
         from: { instanceId: 'inst-led-1', pinId: 'cathode' },
-        to: { instanceId: 'inst-uno-1', pinId: 'gnd1' },
+        to: { instanceId: 'inst-led-2', pinId: 'cathode' },
         color: '#64748b',
       },
-      // D9~ -> R2 -> D2 -> GND (PWM Dimming)
+      // D9~ -> R2 -> D2 -> GND bus (PWM Dimming)
       {
         id: 'wire-4',
         from: { instanceId: 'inst-uno-1', pinId: 'd9' },
@@ -297,10 +307,10 @@ function makeStarterCircuit(): CircuitData {
       {
         id: 'wire-6',
         from: { instanceId: 'inst-led-2', pinId: 'cathode' },
-        to: { instanceId: 'inst-uno-1', pinId: 'gnd1' },
+        to: { instanceId: 'inst-led-3', pinId: 'cathode' },
         color: '#64748b',
       },
-      // D8 -> R3 -> D3 -> GND (Switch Output LED)
+      // D8 -> R3 -> D3 -> GND bus (Switch Output LED)
       {
         id: 'wire-7',
         from: { instanceId: 'inst-uno-1', pinId: 'd8' },
@@ -316,10 +326,10 @@ function makeStarterCircuit(): CircuitData {
       {
         id: 'wire-9',
         from: { instanceId: 'inst-led-3', pinId: 'cathode' },
-        to: { instanceId: 'inst-uno-1', pinId: 'gnd1' },
+        to: { instanceId: 'inst-sw-1', pinId: 'p2' },
         color: '#64748b',
       },
-      // D2 -> SW1 -> GND (Switch Input)
+      // D2 -> SW1 -> GND (Switch Input & single Arduino GND connection)
       {
         id: 'wire-10',
         from: { instanceId: 'inst-uno-1', pinId: 'd2' },
@@ -423,6 +433,8 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
   pendingAutosave: null,
   lastAutosavedAt: null,
   editRevision: 0,
+  savedRevision: 0,
+  currentFilePath: null,
 
   simulationRunning: false,
   simulationPaused: false,
@@ -764,12 +776,14 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
       for (const asset of snapshot.assets) {
         nextAssets[asset.id] = asset;
       }
+      const clonedCircuit = cloneCircuit(snapshot.circuit);
+      const wiringAudit = auditCircuitWiring(clonedCircuit, nextLibrary);
       return {
         projectName: snapshot.projectName,
         createdAt: snapshot.createdAt,
         library: nextLibrary,
         assets: nextAssets,
-        circuit: cloneCircuit(snapshot.circuit),
+        circuit: clonedCircuit,
         selectedInstanceId: null,
         selectedWireId: null,
         pendingWireStart: null,
@@ -778,10 +792,15 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
         transactionBaseline: null,
         pendingAutosave: null,
         lastAutosavedAt: snapshot.savedAt,
-        status: {
-          type: 'success',
-          text: `Restored autosaved project "${snapshot.projectName}".`,
-        },
+        status: wiringAudit.hasWarnings
+          ? {
+              type: 'warning',
+              text: `Restored "${snapshot.projectName}" with wiring warnings: ${wiringAudit.summary}. Existing wires were kept unchanged.`,
+            }
+          : {
+              type: 'success',
+              text: `Restored autosaved project "${snapshot.projectName}".`,
+            },
       };
     });
   },
@@ -1068,51 +1087,34 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
     const start = state.pendingWireStart;
 
     if (!start) {
+      const startLabel = formatPinEndpoint(pinRef, state.circuit, state.library);
       set({
         pendingWireStart: pinRef,
         activeTool: 'wire',
         status: {
           type: 'info',
-          text: 'Wire started — click a second pin in either 2D or 3D view to connect.',
+          text: `Wire started at ${startLabel} — click a second pin in 2D or 3D view to connect.`,
         },
       });
       return;
     }
 
-    if (
-      start.instanceId === pinRef.instanceId &&
-      start.pinId === pinRef.pinId
-    ) {
-      set({ pendingWireStart: null });
-      return;
-    }
-
-    const created = state.addWire(start, pinRef);
-    set({
-      pendingWireStart: null,
-      status: created
-        ? { type: 'success', text: 'Wire connected.' }
-        : { type: 'info', text: 'Wire already exists between these pins.' },
-    });
+    state.addWire(start, pinRef);
+    set({ pendingWireStart: null });
   },
 
   addWire: (from, to, color) => {
     const state = get();
-    if (from.instanceId === to.instanceId && from.pinId === to.pinId) {
+    const validation = validateNewWire(from, to, state.circuit, state.library);
+    if (!validation.ok) {
+      set({
+        status: {
+          type: 'warning',
+          text: validation.message,
+        },
+      });
       return null;
     }
-    const duplicate = state.circuit.wires.some(
-      (w) =>
-        (w.from.instanceId === from.instanceId &&
-          w.from.pinId === from.pinId &&
-          w.to.instanceId === to.instanceId &&
-          w.to.pinId === to.pinId) ||
-        (w.from.instanceId === to.instanceId &&
-          w.from.pinId === to.pinId &&
-          w.to.instanceId === from.instanceId &&
-          w.to.pinId === from.pinId)
-    );
-    if (duplicate) return null;
 
     const wire: Wire = {
       id: generateId('wire'),
@@ -1121,16 +1123,22 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
       color: color ?? state.wireColor,
     };
 
+    const nextCircuit: CircuitData = {
+      ...state.circuit,
+      wires: [...state.circuit.wires, wire],
+    };
+
     set({
       past: pushHistory(state.past, state.circuit),
       future: [],
-      circuit: {
-        ...state.circuit,
-        wires: [...state.circuit.wires, wire],
-      },
+      circuit: nextCircuit,
       selectedWireId: wire.id,
       selectedInstanceId: null,
       editRevision: state.editRevision + 1,
+      status: {
+        type: 'success',
+        text: `Connected ${formatWireEndpoints(wire, nextCircuit, state.library)}.`,
+      },
     });
     return wire;
   },
@@ -1162,6 +1170,7 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
     components,
     assets,
     replaceLibrary = false,
+    filePath = null,
   }) => {
     set((state) => {
       const nextLibrary: Record<string, ComponentDefinition> = replaceLibrary
@@ -1178,12 +1187,16 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
         nextAssets[asset.id] = asset;
       }
 
+      const nextRevision = state.editRevision + 1;
+      const clonedCircuit = cloneCircuit(circuit);
+      const wiringAudit = auditCircuitWiring(clonedCircuit, nextLibrary);
+
       return {
         projectName,
         createdAt,
         library: nextLibrary,
         assets: nextAssets,
-        circuit: cloneCircuit(circuit),
+        circuit: clonedCircuit,
         selectedInstanceId: null,
         selectedWireId: null,
         pendingWireStart: null,
@@ -1191,45 +1204,68 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
         future: [],
         transactionBaseline: null,
         pendingAutosave: null,
-        editRevision: state.editRevision + 1,
-        status: {
-          type: 'success',
-          text: `Loaded "${projectName}" (${circuit.instances.length} components, ${circuit.wires.length} wires).`,
-        },
+        editRevision: nextRevision,
+        savedRevision: nextRevision,
+        currentFilePath: filePath,
+        status: wiringAudit.hasWarnings
+          ? {
+              type: 'warning',
+              text: `Loaded "${projectName}" with wiring warnings: ${wiringAudit.summary}. Existing wires were kept unchanged.`,
+            }
+          : {
+              type: 'success',
+              text: `Loaded "${projectName}" (${circuit.instances.length} components, ${circuit.wires.length} wires).`,
+            },
       };
     });
   },
 
-  newProject: () =>
+  markProjectSaved: (filePath) =>
     set((state) => ({
-      projectName: 'Untitled Circuit',
-      createdAt: new Date().toISOString(),
-      circuit: { instances: [], wires: [] },
-      selectedInstanceId: null,
-      selectedWireId: null,
-      pendingWireStart: null,
-      past: [],
-      future: [],
-      transactionBaseline: null,
-      pendingAutosave: null,
-      editRevision: state.editRevision + 1,
-      status: { type: 'info', text: 'Started a new blank circuit.' },
+      savedRevision: state.editRevision,
+      currentFilePath: filePath !== undefined ? filePath : state.currentFilePath,
     })),
 
+  newProject: () =>
+    set((state) => {
+      const nextRevision = state.editRevision + 1;
+      return {
+        projectName: 'Untitled Circuit',
+        createdAt: new Date().toISOString(),
+        circuit: { instances: [], wires: [] },
+        selectedInstanceId: null,
+        selectedWireId: null,
+        pendingWireStart: null,
+        past: [],
+        future: [],
+        transactionBaseline: null,
+        pendingAutosave: null,
+        editRevision: nextRevision,
+        savedRevision: nextRevision,
+        currentFilePath: null,
+        status: { type: 'info', text: 'Started a new blank circuit.' },
+      };
+    }),
+
   loadStarterDemo: () =>
-    set((state) => ({
-      projectName: 'Arduino Blink Starter',
-      createdAt: new Date().toISOString(),
-      library: { ...makeBuiltinLibrary(), ...state.library },
-      circuit: makeStarterCircuit(),
-      selectedInstanceId: null,
-      selectedWireId: null,
-      pendingWireStart: null,
-      past: [],
-      future: [],
-      transactionBaseline: null,
-      pendingAutosave: null,
-      editRevision: state.editRevision + 1,
-      status: { type: 'info', text: 'Loaded starter demo circuit.' },
-    })),
+    set((state) => {
+      const nextRevision = state.editRevision + 1;
+      return {
+        projectName: 'Arduino Blink Starter',
+        createdAt: new Date().toISOString(),
+        library: { ...makeBuiltinLibrary(), ...state.library },
+        circuit: makeStarterCircuit(),
+        selectedInstanceId: null,
+        selectedWireId: null,
+        pendingWireStart: null,
+        past: [],
+        future: [],
+        transactionBaseline: null,
+        pendingAutosave: null,
+        editRevision: nextRevision,
+        savedRevision: nextRevision,
+        currentFilePath: null,
+        status: { type: 'info', text: 'Loaded starter demo circuit.' },
+      };
+    }),
 }));

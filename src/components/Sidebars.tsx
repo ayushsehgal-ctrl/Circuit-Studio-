@@ -4,6 +4,7 @@ import { BLINK_SAMPLE_HEX, STAGE3_DEMO_HEX } from '../simulation/avrSampleHex';
 import { useCircuitStore } from '../store/useCircuitStore';
 import type { ComponentDefinition } from '../types/circuit';
 import { downloadUint8Array } from '../utils/download';
+import { formatWireEndpoints } from '../utils/wiringRules';
 import { ChevronLeftIcon, ChevronRightIcon } from './Icons';
 
 export function LibrarySidebar({
@@ -46,6 +47,15 @@ export function LibrarySidebar({
       const asset = def.model3D.assetId ? assets[def.model3D.assetId] : undefined;
       const bytes = await exportComponentToCsc(def, asset);
       const safeName = def.name.replace(/[^a-zA-Z0-9_-]/g, '_');
+      if (window.electronAPI) {
+        const saved = await window.electronAPI.saveCscDialog({
+          suggestedName: `${safeName}.csc`,
+          data: bytes,
+        });
+        if (!saved) return;
+        setStatus({ type: 'success', text: `Exported "${saved.name}".` });
+        return;
+      }
       downloadUint8Array(bytes, `${safeName}.csc`);
       setStatus({ type: 'success', text: `Exported "${safeName}.csc".` });
     } catch (err) {
@@ -213,6 +223,24 @@ export function InspectorSidebar({
   });
   const activeSerialTargetId =
     (isArduino && selectedInstance ? selectedInstance.id : arduinoInstances[0]?.id) ?? null;
+
+  async function handleOpenHexClick() {
+    if (!selectedInstance) return;
+    if (window.electronAPI) {
+      try {
+        const file = await window.electronAPI.openHexDialog();
+        if (!file) return;
+        loadArduinoFirmware(selectedInstance.id, file.text, file.name);
+      } catch (err) {
+        setStatus({
+          type: 'error',
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+    hexInputRef.current?.click();
+  }
 
   async function handleHexFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -418,7 +446,7 @@ export function InspectorSidebar({
                 <div className="inline-controls">
                   <button
                     className="btn small primary"
-                    onClick={() => hexInputRef.current?.click()}
+                    onClick={() => void handleOpenHexClick()}
                   >
                     Load .hex File
                   </button>
@@ -536,11 +564,11 @@ export function InspectorSidebar({
         ) : selectedWire ? (
           <div className="inspector-section">
             <h3>Selected Wire</h3>
-            <p className="muted">
-              From: <code>{selectedWire.from.instanceId}.{selectedWire.from.pinId}</code>
-              <br />
-              To: <code>{selectedWire.to.instanceId}.{selectedWire.to.pinId}</code>
-            </p>
+            <div className="meta-kv">
+              <div className="wire-endpoints-label">
+                <strong>{formatWireEndpoints(selectedWire, circuit, library)}</strong>
+              </div>
+            </div>
             {selectedWireSim && (
               <div className="meta-kv">
                 <div>Node Voltage: <strong>{selectedWireSim.voltageV.toFixed(2)} V</strong></div>

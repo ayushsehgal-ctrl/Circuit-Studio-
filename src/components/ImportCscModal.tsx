@@ -17,15 +17,12 @@ export function ImportCscModal({ onClose }: { onClose: () => void }) {
   const [loading, setLoading] = useState(false);
   const [preview, setPreview] = useState<ImportedCscComponent | null>(null);
 
-  async function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setFileName(file.name);
+  async function loadCscBytes(name: string, bytes: Uint8Array) {
+    setFileName(name);
     setError(null);
     setPreview(null);
     setLoading(true);
     try {
-      const bytes = await readFileAsUint8Array(file);
       const imported = await importComponentFromCsc(bytes);
       setPreview(imported);
     } catch (err) {
@@ -33,6 +30,24 @@ export function ImportCscModal({ onClose }: { onClose: () => void }) {
     } finally {
       setLoading(false);
     }
+  }
+
+  async function handleNativePickCsc() {
+    if (!window.electronAPI) return;
+    try {
+      const file = await window.electronAPI.openCscDialog();
+      if (!file) return;
+      await loadCscBytes(file.name, file.data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const bytes = await readFileAsUint8Array(file);
+    await loadCscBytes(file.name, bytes);
   }
 
   function handleAdd(placeImmediately: boolean) {
@@ -63,16 +78,28 @@ export function ImportCscModal({ onClose }: { onClose: () => void }) {
         </div>
 
         <div className="modal-body">
-          <label className="file-dropzone">
-            <input
-              type="file"
-              accept=".csc,.zip"
-              onChange={handleFileChange}
-            />
-            <span>
-              {fileName ? `Selected: ${fileName}` : 'Choose a .csc component package…'}
-            </span>
-          </label>
+          {window.electronAPI ? (
+            <button
+              type="button"
+              className="file-dropzone"
+              onClick={() => void handleNativePickCsc()}
+            >
+              <span>
+                {fileName ? `Selected: ${fileName}` : 'Choose a .csc component package…'}
+              </span>
+            </button>
+          ) : (
+            <label className="file-dropzone">
+              <input
+                type="file"
+                accept=".csc,.zip"
+                onChange={handleFileChange}
+              />
+              <span>
+                {fileName ? `Selected: ${fileName}` : 'Choose a .csc component package…'}
+              </span>
+            </label>
+          )}
 
           {loading && <div className="alert info">Validating .csc archive…</div>}
           {error && <div className="alert error">{error}</div>}

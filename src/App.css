@@ -371,6 +371,11 @@
   color: var(--status-err-text);
 }
 
+.status-bar.warning {
+  background: var(--status-warn-bg);
+  color: var(--status-warn-text);
+}
+
 /* ==================== Workspace ==================== */
 .workspace {
   display: flex;

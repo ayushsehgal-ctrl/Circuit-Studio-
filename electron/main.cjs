@@ -1,0 +1,478 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const {
+  app,
+  BrowserWindow,
+  Menu,
+  dialog,
+  ipcMain,
+  protocol,
+} = require('electron');
+
+const APP_SCHEME = 'app';
+const APP_HOST = 'circuit-studio';
+const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL || '';
+
+// Register custom scheme BEFORE app.whenReady() so ES module workers,
+// IndexedDB, and 3D model loading work identically offline without file:// CORS issues.
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: APP_SCHEME,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true,
+    },
+  },
+]);
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.ico': 'image/x-icon',
+  '.wasm': 'application/wasm',
+  '.glb': 'model/gltf-binary',
+  '.gltf': 'model/gltf+json',
+  '.hex': 'text/plain; charset=utf-8',
+};
+
+let mainWindow = null;
+let pendingOpenCspPath = null;
+let hasUnsavedChanges = false;
+let currentProjectTitle = 'Circuit Studio';
+let allowForceClose = false;
+
+function extractCspPathFromArgv(argv) {
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i];
+    if (!arg || arg.startsWith('-')) continue;
+    if (arg.toLowerCase().endsWith('.csp')) {
+      const resolved = path.resolve(arg);
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+        return resolved;
+      }
+    }
+  }
+  return null;
+}
+
+function readCspFilePayload(filePath) {
+  const bytes = fs.readFileSync(filePath);
+  return {
+    filePath,
+    name: path.basename(filePath),
+    data: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+  };
+}
+
+function updateWindowTitle() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const dirtyMark = hasUnsavedChanges ? ' *' : '';
+  mainWindow.setTitle(`${currentProjectTitle}${dirtyMark} — Circuit Studio`);
+}
+
+function sendOpenCspToWindow(filePath) {
+  if (!filePath) return;
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isLoading()) {
+    pendingOpenCspPath = filePath;
+    return;
+  }
+  try {
+    const payload = readCspFilePayload(filePath);
+    mainWindow.webContents.send('file:open-csp-external', payload);
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
+  } catch (err) {
+    dialog.showErrorBox(
+      'Unable to Open Project',
+      `Failed to read "${filePath}":\n${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+}
+
+// Enforce single instance on Windows so double-clicking a .csp opens in the running window
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  pendingOpenCspPath = extractCspPathFromArgv(process.argv);
+
+  app.on('second-instance', (_event, commandLine) => {
+    const cspPath = extractCspPathFromArgv(commandLine);
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+    if (cspPath) {
+      sendOpenCspToWindow(cspPath);
+    }
+  });
+
+  // macOS file-open support (harmless on Windows)
+  app.on('open-file', (event, filePath) => {
+    event.preventDefault();
+    if (filePath.toLowerCase().endsWith('.csp')) {
+      sendOpenCspToWindow(filePath);
+    }
+  });
+}
+
+function registerAppProtocol() {
+  const distDir = path.resolve(__dirname, '..', 'dist');
+
+  protocol.handle(APP_SCHEME, async (request) => {
+    try {
+      const reqUrl = new URL(request.url);
+      let relPath = decodeURIComponent(reqUrl.pathname);
+      if (relPath === '/' || relPath === '') {
+        relPath = '/index.html';
+      }
+
+      // Prevent directory traversal outside dist/
+      const fullPath = path.resolve(distDir, '.' + relPath);
+      if (!fullPath.startsWith(distDir + path.sep) && fullPath !== distDir) {
+        return new Response('Forbidden', { status: 403 });
+      }
+
+      const targetPath =
+        fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()
+          ? fullPath
+          : path.join(distDir, 'index.html');
+
+      const data = await fs.promises.readFile(targetPath);
+      const ext = path.extname(targetPath).toLowerCase();
+      const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+
+      return new Response(data, {
+        status: 200,
+        headers: {
+          'Content-Type': contentType,
+          'Cache-Control': 'no-cache',
+        },
+      });
+    } catch {
+      return new Response('Not Found', { status: 404 });
+    }
+  });
+}
+
+function buildAppMenu() {
+  const sendAction = (action) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('menu:action', action);
+    }
+  };
+
+  const template = [
+    {
+      label: 'File',
+      submenu: [
+        {
+          label: 'New Project',
+          accelerator: 'CmdOrCtrl+N',
+          click: () => sendAction('new'),
+        },
+        {
+          label: 'Open Project (.csp)…',
+          accelerator: 'CmdOrCtrl+O',
+          click: () => sendAction('open'),
+        },
+        { type: 'separator' },
+        {
+          label: 'Save Project',
+          accelerator: 'CmdOrCtrl+S',
+          click: () => sendAction('save'),
+        },
+        {
+          label: 'Save Project As…',
+          accelerator: 'CmdOrCtrl+Shift+S',
+          click: () => sendAction('save-as'),
+        },
+        { type: 'separator' },
+        { role: 'quit' },
+      ],
+    },
+    {
+      label: 'Edit',
+      submenu: [
+        { role: 'cut' },
+        { role: 'copy' },
+        { role: 'paste' },
+        { role: 'selectAll' },
+      ],
+    },
+    {
+      label: 'View',
+      submenu: [
+        ...(DEV_SERVER_URL ? [{ role: 'reload' }, { role: 'toggleDevTools' }, { type: 'separator' }] : []),
+        { role: 'resetZoom' },
+        { role: 'zoomIn' },
+        { role: 'zoomOut' },
+        { type: 'separator' },
+        { role: 'togglefullscreen' },
+      ],
+    },
+  ];
+
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+function createMainWindow() {
+  const iconPath = path.resolve(__dirname, '..', 'build', 'icon.ico');
+  const win = new BrowserWindow({
+    width: 1400,
+    height: 860,
+    minWidth: 1100,
+    minHeight: 700,
+    backgroundColor: '#070b14',
+    show: false,
+    title: 'Circuit Studio',
+    ...(fs.existsSync(iconPath) ? { icon: iconPath } : {}),
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      spellcheck: false,
+    },
+  });
+
+  mainWindow = win;
+
+  win.once('ready-to-show', () => {
+    updateWindowTitle();
+    win.show();
+  });
+
+  // Security: disallow popups and external navigations
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (event, url) => {
+    const allowedPrefix = DEV_SERVER_URL
+      ? DEV_SERVER_URL
+      : `${APP_SCHEME}://${APP_HOST}`;
+    if (!url.startsWith(allowedPrefix)) {
+      event.preventDefault();
+    }
+  });
+
+  // Warn before closing with unsaved changes
+  win.on('close', (event) => {
+    if (!hasUnsavedChanges || allowForceClose) return;
+    event.preventDefault();
+
+    dialog
+      .showMessageBox(win, {
+        type: 'warning',
+        buttons: ['Save', "Don't Save", 'Cancel'],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true,
+        title: 'Unsaved Changes',
+        message: `Save changes to "${currentProjectTitle}" before closing?`,
+        detail: 'Your unsaved circuit edits will be lost if you close without saving.',
+      })
+      .then(({ response }) => {
+        if (response === 0) {
+          win.webContents.send('menu:action', 'save-and-close');
+        } else if (response === 1) {
+          allowForceClose = true;
+          win.close();
+        }
+      })
+      .catch(() => {
+        // Keep window open if dialog fails
+      });
+  });
+
+  win.on('closed', () => {
+    mainWindow = null;
+  });
+
+  if (DEV_SERVER_URL) {
+    void win.loadURL(DEV_SERVER_URL);
+  } else {
+    void win.loadURL(`${APP_SCHEME}://${APP_HOST}/index.html`);
+  }
+}
+
+function registerIpcHandlers() {
+  ipcMain.handle('dialog:open-csp', async () => {
+    const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const res = await dialog.showOpenDialog(parent, {
+      title: 'Open Circuit Studio Project',
+      properties: ['openFile'],
+      filters: [
+        { name: 'Circuit Studio Project (*.csp)', extensions: ['csp'] },
+        { name: 'All Files', extensions: ['*'] },
+      ],
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    return readCspFilePayload(res.filePaths[0]);
+  });
+
+  ipcMain.handle('dialog:save-csp', async (_event, args) => {
+    const { filePath, suggestedName, data, forceDialog } = args || {};
+    if (!(data instanceof Uint8Array)) {
+      throw new Error('Invalid project payload.');
+    }
+
+    let targetPath = !forceDialog && typeof filePath === 'string' && filePath.length > 0 ? filePath : null;
+
+    if (!targetPath) {
+      const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+      const defaultName =
+        typeof suggestedName === 'string' && suggestedName.trim().length > 0
+          ? suggestedName.trim().endsWith('.csp')
+            ? suggestedName.trim()
+            : `${suggestedName.trim()}.csp`
+          : 'circuit.csp';
+
+      const res = await dialog.showSaveDialog(parent, {
+        title: forceDialog ? 'Save Circuit Studio Project As' : 'Save Circuit Studio Project',
+        defaultPath: defaultName,
+        filters: [{ name: 'Circuit Studio Project (*.csp)', extensions: ['csp'] }],
+      });
+      if (res.canceled || !res.filePath) return null;
+      targetPath = res.filePath.toLowerCase().endsWith('.csp')
+        ? res.filePath
+        : `${res.filePath}.csp`;
+    }
+
+    await fs.promises.writeFile(targetPath, Buffer.from(data.buffer, data.byteOffset, data.byteLength));
+    return {
+      filePath: targetPath,
+      name: path.basename(targetPath),
+    };
+  });
+
+  ipcMain.handle('dialog:open-csc', async () => {
+    const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const res = await dialog.showOpenDialog(parent, {
+      title: 'Import Circuit Studio Component',
+      properties: ['openFile'],
+      filters: [
+        { name: 'Circuit Studio Component (*.csc)', extensions: ['csc'] },
+        { name: 'All Files', extensions: ['*'] },
+      ],
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    const filePath = res.filePaths[0];
+    const bytes = await fs.promises.readFile(filePath);
+    return {
+      filePath,
+      name: path.basename(filePath),
+      data: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+    };
+  });
+
+  ipcMain.handle('dialog:save-csc', async (_event, args) => {
+    const { suggestedName, data } = args || {};
+    if (!(data instanceof Uint8Array)) {
+      throw new Error('Invalid component payload.');
+    }
+    const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const defaultName =
+      typeof suggestedName === 'string' && suggestedName.trim().length > 0
+        ? suggestedName.trim().endsWith('.csc')
+          ? suggestedName.trim()
+          : `${suggestedName.trim()}.csc`
+        : 'component.csc';
+
+    const res = await dialog.showSaveDialog(parent, {
+      title: 'Export Circuit Studio Component',
+      defaultPath: defaultName,
+      filters: [{ name: 'Circuit Studio Component (*.csc)', extensions: ['csc'] }],
+    });
+    if (res.canceled || !res.filePath) return null;
+    const targetPath = res.filePath.toLowerCase().endsWith('.csc')
+      ? res.filePath
+      : `${res.filePath}.csc`;
+
+    await fs.promises.writeFile(targetPath, Buffer.from(data.buffer, data.byteOffset, data.byteLength));
+    return {
+      filePath: targetPath,
+      name: path.basename(targetPath),
+    };
+  });
+
+  ipcMain.handle('dialog:open-hex', async () => {
+    const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const res = await dialog.showOpenDialog(parent, {
+      title: 'Load Arduino Firmware (.hex)',
+      properties: ['openFile'],
+      filters: [
+        { name: 'Intel HEX Firmware (*.hex)', extensions: ['hex'] },
+        { name: 'All Files', extensions: ['*'] },
+      ],
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    const filePath = res.filePaths[0];
+    const text = await fs.promises.readFile(filePath, 'utf8');
+    return {
+      filePath,
+      name: path.basename(filePath),
+      text,
+    };
+  });
+
+  ipcMain.handle('file:consume-pending-csp', async () => {
+    if (!pendingOpenCspPath) return null;
+    const p = pendingOpenCspPath;
+    pendingOpenCspPath = null;
+    try {
+      return readCspFilePayload(p);
+    } catch {
+      return null;
+    }
+  });
+
+  ipcMain.on('app:set-dirty-state', (_event, payload) => {
+    hasUnsavedChanges = Boolean(payload?.dirty);
+    if (typeof payload?.projectName === 'string' && payload.projectName.trim()) {
+      currentProjectTitle = payload.projectName.trim();
+    }
+    updateWindowTitle();
+  });
+
+  ipcMain.on('app:confirm-close', () => {
+    allowForceClose = true;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.close();
+    }
+  });
+}
+
+if (gotLock) {
+  app.whenReady().then(() => {
+    if (!DEV_SERVER_URL) {
+      registerAppProtocol();
+    }
+    registerIpcHandlers();
+    buildAppMenu();
+    createMainWindow();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createMainWindow();
+      }
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') {
+      app.quit();
+    }
+  });
+}

@@ -1,14 +1,62 @@
 {
   "name": "circuit-studio",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "2D/3D Electronics Designer with DC & Arduino Uno Simulation",
+  "author": "Circuit Studio",
   "type": "module",
+  "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
+    "dev:electron": "node scripts/electron-dev.mjs",
     "build": "tsc -b && vite build",
+    "build:electron": "npm run build && electron-builder --win nsis --x64",
+    "build:electron:dir": "npm run build && electron-builder --win --x64 --dir",
     "lint": "oxlint",
     "preview": "vite preview",
     "test": "vitest run"
+  },
+  "build": {
+    "appId": "com.circuitstudio.app",
+    "productName": "Circuit Studio",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "build/icon.ico",
+      "package.json"
+    ],
+    "fileAssociations": [
+      {
+        "ext": "csp",
+        "name": "Circuit Studio Project",
+        "description": "Circuit Studio Electronics Project",
+        "role": "Editor",
+        "icon": "build/icon.ico"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico",
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Circuit Studio"
+    }
   },
   "dependencies": {
     "@react-three/drei": "^10.7.9",
@@ -28,6 +76,8 @@
     "@types/react-dom": "^19.3.0",
     "@types/three": "^0.188.0",
     "@vitejs/plugin-react": "^6.3.1",
+    "electron": "^45.8.3",
+    "electron-builder": "^26.18.0",
     "oxlint": "^1.98.0",
     "typescript": "~7.1.2",
     "vite": "^8.4.5",

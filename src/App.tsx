@@ -8,6 +8,11 @@ import { InspectorSidebar, LibrarySidebar } from './components/Sidebars';
 import { Toolbar } from './components/Toolbar';
 import { useAvrSimulation } from './simulation/useAvrSimulation';
 import { useCircuitStore } from './store/useCircuitStore';
+import {
+  openExternalCspPayload,
+  openProjectCspNative,
+  saveProjectCsp,
+} from './utils/projectFiles';
 import './App.css';
 
 export function App() {
@@ -27,6 +32,9 @@ export function App() {
   const isHydrated = useCircuitStore((s) => s.isHydrated);
   const pendingAutosave = useCircuitStore((s) => s.pendingAutosave);
   const editRevision = useCircuitStore((s) => s.editRevision);
+  const savedRevision = useCircuitStore((s) => s.savedRevision);
+  const projectName = useCircuitStore((s) => s.projectName);
+  const isDirty = editRevision !== savedRevision;
   const simulationRunning = useCircuitStore((s) => s.simulationRunning);
   const simulationPaused = useCircuitStore((s) => s.simulationPaused);
   const circuit = useCircuitStore((s) => s.circuit);
@@ -36,6 +44,7 @@ export function App() {
   const restoreAutosave = useCircuitStore((s) => s.restoreAutosave);
   const dismissAutosave = useCircuitStore((s) => s.dismissAutosave);
   const recomputeSimulation = useCircuitStore((s) => s.recomputeSimulation);
+  const newProject = useCircuitStore((s) => s.newProject);
 
   const { sendSerialText } = useAvrSimulation();
 
@@ -53,6 +62,60 @@ export function App() {
   useEffect(() => {
     void hydrateFromStorage();
   }, [hydrateFromStorage]);
+
+  // Sync unsaved-changes state to Electron window title & close guard
+  useEffect(() => {
+    if (window.electronAPI) {
+      window.electronAPI.setDirtyState(isDirty, projectName);
+      return;
+    }
+    if (!isDirty) return;
+    function handleBeforeUnload(e: BeforeUnloadEvent) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [isDirty, projectName]);
+
+  // Desktop IPC: open .csp passed via OS file association & handle native menu actions
+  useEffect(() => {
+    const api = window.electronAPI;
+    if (!api) return;
+
+    void api.consumePendingCsp().then((payload) => {
+      if (payload) {
+        void openExternalCspPayload(payload);
+      }
+    });
+
+    const unsubOpen = api.onOpenCspExternal((payload) => {
+      void openExternalCspPayload(payload);
+    });
+
+    const unsubMenu = api.onMenuAction((action) => {
+      if (action === 'new') {
+        newProject();
+      } else if (action === 'open') {
+        void openProjectCspNative();
+      } else if (action === 'save') {
+        void saveProjectCsp({ saveAs: false });
+      } else if (action === 'save-as') {
+        void saveProjectCsp({ saveAs: true });
+      } else if (action === 'save-and-close') {
+        void saveProjectCsp({ saveAs: false }).then((saved) => {
+          if (saved) {
+            api.confirmClose();
+          }
+        });
+      }
+    });
+
+    return () => {
+      unsubOpen();
+      unsubMenu();
+    };
+  }, [newProject]);
 
   // Keep live DC simulation synchronized whenever circuit or library edits occur
   useEffect(() => {
@@ -84,6 +147,16 @@ export function App() {
       const mod = e.ctrlKey || e.metaKey;
       if (mod && !showImportCsc && !showImportModel) {
         const key = e.key.toLowerCase();
+        if (key === 'o') {
+          e.preventDefault();
+          void openProjectCspNative();
+          return;
+        }
+        if (key === 's') {
+          e.preventDefault();
+          void saveProjectCsp({ saveAs: e.shiftKey });
+          return;
+        }
         if (key === 'z' && e.shiftKey) {
           e.preventDefault();
           redo();

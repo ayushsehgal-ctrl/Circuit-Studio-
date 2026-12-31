@@ -1,7 +1,11 @@
 import { useRef } from 'react';
-import { exportProjectToCsp, importProjectFromCsp } from '../formats/csp';
 import { WIRE_COLORS, useCircuitStore } from '../store/useCircuitStore';
-import { downloadUint8Array, readFileAsUint8Array } from '../utils/download';
+import { readFileAsUint8Array } from '../utils/download';
+import {
+  loadCspBytesIntoStore,
+  openProjectCspNative,
+  saveProjectCsp,
+} from '../utils/projectFiles';
 import {
   BoltIcon,
   CubeIcon,
@@ -32,10 +36,6 @@ export function Toolbar({
   onOpenImportModel: () => void;
 }) {
   const projectName = useCircuitStore((s) => s.projectName);
-  const createdAt = useCircuitStore((s) => s.createdAt);
-  const circuit = useCircuitStore((s) => s.circuit);
-  const library = useCircuitStore((s) => s.library);
-  const assets = useCircuitStore((s) => s.assets);
   const viewMode = useCircuitStore((s) => s.viewMode);
   const wireColor = useCircuitStore((s) => s.wireColor);
   const selectedInstanceId = useCircuitStore((s) => s.selectedInstanceId);
@@ -48,6 +48,7 @@ export function Toolbar({
   const theme = useCircuitStore((s) => s.theme);
   const libraryOpen = useCircuitStore((s) => s.libraryOpen);
   const inspectorOpen = useCircuitStore((s) => s.inspectorOpen);
+  const isDirty = useCircuitStore((s) => s.editRevision !== s.savedRevision);
 
   const setProjectName = useCircuitStore((s) => s.setProjectName);
   const setViewMode = useCircuitStore((s) => s.setViewMode);
@@ -64,33 +65,15 @@ export function Toolbar({
   const rotateInstance = useCircuitStore((s) => s.rotateInstance);
   const deleteSelection = useCircuitStore((s) => s.deleteSelection);
   const cancelPendingWire = useCircuitStore((s) => s.cancelPendingWire);
-  const loadProject = useCircuitStore((s) => s.loadProject);
   const newProject = useCircuitStore((s) => s.newProject);
   const loadStarterDemo = useCircuitStore((s) => s.loadStarterDemo);
-  const setStatus = useCircuitStore((s) => s.setStatus);
 
   const openFileRef = useRef<HTMLInputElement | null>(null);
 
-  async function handleSaveCsp() {
-    try {
-      const bytes = await exportProjectToCsp({
-        projectName,
-        circuit,
-        library,
-        assets,
-        createdAt,
-      });
-      const safeName = (projectName.trim() || 'circuit').replace(/[^a-zA-Z0-9_-]/g, '_');
-      downloadUint8Array(bytes, `${safeName}.csp`);
-      setStatus({
-        type: 'success',
-        text: `Saved self-contained project "${safeName}.csp".`,
-      });
-    } catch (err) {
-      setStatus({
-        type: 'error',
-        text: err instanceof Error ? err.message : String(err),
-      });
+  async function handleOpenClick() {
+    const handledNatively = await openProjectCspNative();
+    if (!handledNatively) {
+      openFileRef.current?.click();
     }
   }
 
@@ -98,23 +81,8 @@ export function Toolbar({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-
-    try {
-      const bytes = await readFileAsUint8Array(file);
-      const imported = await importProjectFromCsp(bytes);
-      loadProject({
-        projectName: imported.manifest.name,
-        createdAt: imported.manifest.createdAt,
-        circuit: imported.circuit,
-        components: imported.components,
-        assets: imported.assets,
-      });
-    } catch (err) {
-      setStatus({
-        type: 'error',
-        text: err instanceof Error ? err.message : String(err),
-      });
-    }
+    const bytes = await readFileAsUint8Array(file);
+    await loadCspBytesIntoStore(bytes, null);
   }
 
   return (
@@ -149,15 +117,19 @@ export function Toolbar({
         </button>
         <button
           className="btn toolbar-btn secondary"
-          onClick={() => openFileRef.current?.click()}
-          title="Open .csp project file"
+          onClick={() => void handleOpenClick()}
+          title="Open .csp project file (Ctrl+O)"
         >
           <FolderOpenIcon size={14} />
           <span className="btn-label">Open</span>
         </button>
-        <button className="btn toolbar-btn secondary" onClick={handleSaveCsp} title="Save self-contained .csp project">
+        <button
+          className="btn toolbar-btn secondary"
+          onClick={() => void saveProjectCsp({ saveAs: false })}
+          title="Save .csp project (Ctrl+S · Ctrl+Shift+S for Save As)"
+        >
           <SaveIcon size={14} />
-          <span className="btn-label">Save</span>
+          <span className="btn-label">{isDirty ? 'Save*' : 'Save'}</span>
         </button>
         <input
           ref={openFileRef}
