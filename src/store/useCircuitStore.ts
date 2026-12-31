@@ -1,6 +1,9 @@
 import { create } from 'zustand';
 import { BUILTIN_COMPONENTS } from '../data/builtinComponents';
+import type { ArduinoPinSnapshot } from '../simulation/arduinoPinMap';
+import { STAGE3_DEMO_HEX } from '../simulation/avrSampleHex';
 import { solveCircuitDC, type SimulationResult } from '../simulation/dcSolver';
+import { parseIntelHex } from '../simulation/intelHex';
 import {
   indexedDbPersistence,
   type PersistenceBackend,
@@ -40,6 +43,18 @@ export interface StatusBanner {
   text: string;
 }
 
+export type UiTheme = 'dark' | 'light';
+
+function loadInitialTheme(): UiTheme {
+  try {
+    const saved = window.localStorage.getItem('circuit-studio-theme');
+    if (saved === 'light' || saved === 'dark') return saved;
+  } catch {
+    // ignore in non-browser test environments
+  }
+  return 'dark';
+}
+
 export interface CircuitStudioState {
   projectName: string;
   createdAt: string;
@@ -65,9 +80,19 @@ export interface CircuitStudioState {
   lastAutosavedAt: string | null;
   editRevision: number;
 
-  // DC Simulation (Stage 2)
+  // DC + Arduino MCU Simulation (Stages 2 & 3)
   simulationRunning: boolean;
+  simulationPaused: boolean;
   simulationResult: SimulationResult | null;
+  arduinoSnapshots: Record<string, ArduinoPinSnapshot>;
+  serialLog: string;
+  simResetNonce: number;
+
+  // UI Layout & Theme
+  theme: UiTheme;
+  libraryOpen: boolean;
+  inspectorOpen: boolean;
+  splitRatio: number;
 
   // Project actions
   setProjectName: (name: string) => void;
@@ -75,11 +100,25 @@ export interface CircuitStudioState {
   setActiveTool: (tool: EditorTool) => void;
   setViewMode: (mode: ViewMode) => void;
   setWireColor: (color: string) => void;
+  setTheme: (theme: UiTheme) => void;
+  toggleTheme: () => void;
+  setLibraryOpen: (open: boolean) => void;
+  toggleLibrary: () => void;
+  setInspectorOpen: (open: boolean) => void;
+  toggleInspector: () => void;
+  setSplitRatio: (ratio: number) => void;
 
   // Simulation actions
   startSimulation: () => void;
+  pauseSimulation: () => void;
   stopSimulation: () => void;
+  resetSimulation: () => void;
   recomputeSimulation: () => void;
+  applyArduinoSnapshots: (snapshots: Record<string, ArduinoPinSnapshot>) => void;
+  appendSerialOutput: (text: string) => void;
+  clearSerialLog: () => void;
+  loadArduinoFirmware: (instanceId: string, hex: string, fileName: string) => void;
+  clearArduinoFirmware: (instanceId: string) => void;
 
   // History actions
   beginTransaction: () => void;
@@ -154,87 +193,142 @@ function makeStarterCircuit(): CircuitData {
   return {
     instances: [
       {
-        id: 'inst-bat-1',
-        componentId: 'builtin-battery',
-        label: 'BAT1',
-        position: { x: -65, y: -25, z: 0 },
+        id: 'inst-uno-1',
+        componentId: 'builtin-arduino-uno',
+        label: 'U1',
+        position: { x: -45, y: 0, z: 0 },
         rotationDeg: 0,
-        properties: { voltageV: 9 },
+        properties: {
+          firmwareHex: STAGE3_DEMO_HEX,
+          firmwareFileName: 'stage3_demo.ino.hex',
+        },
       },
-      {
-        id: 'inst-sw-1',
-        componentId: 'builtin-switch',
-        label: 'SW1',
-        position: { x: -15, y: -42.5, z: 0 },
-        rotationDeg: 0,
-        properties: { closed: true },
-      },
+      // Blink LED on D13
       {
         id: 'inst-res-1',
         componentId: 'builtin-resistor',
         label: 'R1',
-        position: { x: 25, y: -42.5, z: 0 },
+        position: { x: 20, y: -35, z: 0 },
         rotationDeg: 0,
-        properties: { resistanceOhm: 470 },
+        properties: { resistanceOhm: 220 },
       },
       {
         id: 'inst-led-1',
         componentId: 'builtin-led',
         label: 'D1',
-        position: { x: 60, y: -25, z: 0 },
+        position: { x: 55, y: -35, z: 0 },
         rotationDeg: 0,
       },
+      // PWM LED on D9~
       {
-        id: 'inst-uno-1',
-        componentId: 'builtin-arduino-uno',
-        label: 'U1',
-        position: { x: -25, y: 30, z: 0 },
+        id: 'inst-res-2',
+        componentId: 'builtin-resistor',
+        label: 'R2',
+        position: { x: 20, y: -10, z: 0 },
         rotationDeg: 0,
+        properties: { resistanceOhm: 220 },
       },
       {
-        id: 'inst-motor-1',
-        componentId: 'builtin-dc-motor',
-        label: 'M1',
-        position: { x: 50, y: 30, z: 0 },
+        id: 'inst-led-2',
+        componentId: 'builtin-led',
+        label: 'D2',
+        position: { x: 55, y: -10, z: 0 },
         rotationDeg: 0,
+      },
+      // Switch-controlled LED on D8
+      {
+        id: 'inst-res-3',
+        componentId: 'builtin-resistor',
+        label: 'R3',
+        position: { x: 20, y: 15, z: 0 },
+        rotationDeg: 0,
+        properties: { resistanceOhm: 220 },
+      },
+      {
+        id: 'inst-led-3',
+        componentId: 'builtin-led',
+        label: 'D3',
+        position: { x: 55, y: 15, z: 0 },
+        rotationDeg: 0,
+      },
+      // Input switch on D2 -> GND (active-LOW with INPUT_PULLUP)
+      {
+        id: 'inst-sw-1',
+        componentId: 'builtin-switch',
+        label: 'SW1',
+        position: { x: 35, y: 42.5, z: 0 },
+        rotationDeg: 0,
+        properties: { closed: false },
       },
     ],
     wires: [
-      // Battery -> Switch -> Resistor -> LED -> Battery (-)
+      // D13 -> R1 -> D1 -> GND (500ms Blink)
       {
         id: 'wire-1',
-        from: { instanceId: 'inst-bat-1', pinId: 'pos' },
-        to: { instanceId: 'inst-sw-1', pinId: 'p1' },
-        color: '#ef4444',
-      },
-      {
-        id: 'wire-2',
-        from: { instanceId: 'inst-sw-1', pinId: 'p2' },
+        from: { instanceId: 'inst-uno-1', pinId: 'd13' },
         to: { instanceId: 'inst-res-1', pinId: 'p1' },
         color: '#f59e0b',
       },
       {
-        id: 'wire-3',
+        id: 'wire-2',
         from: { instanceId: 'inst-res-1', pinId: 'p2' },
         to: { instanceId: 'inst-led-1', pinId: 'anode' },
         color: '#f59e0b',
       },
       {
-        id: 'wire-4',
+        id: 'wire-3',
         from: { instanceId: 'inst-led-1', pinId: 'cathode' },
-        to: { instanceId: 'inst-bat-1', pinId: 'neg' },
+        to: { instanceId: 'inst-uno-1', pinId: 'gnd1' },
         color: '#64748b',
       },
-      // Arduino 5V/GND -> DC Motor
+      // D9~ -> R2 -> D2 -> GND (PWM Dimming)
+      {
+        id: 'wire-4',
+        from: { instanceId: 'inst-uno-1', pinId: 'd9' },
+        to: { instanceId: 'inst-res-2', pinId: 'p1' },
+        color: '#10b981',
+      },
       {
         id: 'wire-5',
-        from: { instanceId: 'inst-uno-1', pinId: '5v' },
-        to: { instanceId: 'inst-motor-1', pinId: 'pos' },
-        color: '#ef4444',
+        from: { instanceId: 'inst-res-2', pinId: 'p2' },
+        to: { instanceId: 'inst-led-2', pinId: 'anode' },
+        color: '#10b981',
       },
       {
         id: 'wire-6',
-        from: { instanceId: 'inst-motor-1', pinId: 'neg' },
+        from: { instanceId: 'inst-led-2', pinId: 'cathode' },
+        to: { instanceId: 'inst-uno-1', pinId: 'gnd1' },
+        color: '#64748b',
+      },
+      // D8 -> R3 -> D3 -> GND (Switch Output LED)
+      {
+        id: 'wire-7',
+        from: { instanceId: 'inst-uno-1', pinId: 'd8' },
+        to: { instanceId: 'inst-res-3', pinId: 'p1' },
+        color: '#38bdf8',
+      },
+      {
+        id: 'wire-8',
+        from: { instanceId: 'inst-res-3', pinId: 'p2' },
+        to: { instanceId: 'inst-led-3', pinId: 'anode' },
+        color: '#38bdf8',
+      },
+      {
+        id: 'wire-9',
+        from: { instanceId: 'inst-led-3', pinId: 'cathode' },
+        to: { instanceId: 'inst-uno-1', pinId: 'gnd1' },
+        color: '#64748b',
+      },
+      // D2 -> SW1 -> GND (Switch Input)
+      {
+        id: 'wire-10',
+        from: { instanceId: 'inst-uno-1', pinId: 'd2' },
+        to: { instanceId: 'inst-sw-1', pinId: 'p1' },
+        color: '#a855f7',
+      },
+      {
+        id: 'wire-11',
+        from: { instanceId: 'inst-sw-1', pinId: 'p2' },
         to: { instanceId: 'inst-uno-1', pinId: 'gnd1' },
         color: '#64748b',
       },
@@ -299,12 +393,12 @@ function nextLabelForComponent(
 }
 
 export const WIRE_COLORS = [
-  { label: 'Red (VCC)', value: '#ef4444' },
-  { label: 'Slate (GND)', value: '#64748b' },
-  { label: 'Amber (Signal)', value: '#f59e0b' },
-  { label: 'Sky (Digital)', value: '#38bdf8' },
-  { label: 'Emerald (PWM)', value: '#10b981' },
-  { label: 'Violet (Analog)', value: '#a855f7' },
+  { label: 'Red', value: '#ef4444' },
+  { label: 'Slate', value: '#64748b' },
+  { label: 'Amber', value: '#f59e0b' },
+  { label: 'Sky', value: '#38bdf8' },
+  { label: 'Green', value: '#10b981' },
+  { label: 'Violet', value: '#a855f7' },
 ];
 
 export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
@@ -331,7 +425,16 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
   editRevision: 0,
 
   simulationRunning: false,
+  simulationPaused: false,
   simulationResult: null,
+  arduinoSnapshots: {},
+  serialLog: '',
+  simResetNonce: 0,
+
+  theme: loadInitialTheme(),
+  libraryOpen: true,
+  inspectorOpen: true,
+  splitRatio: 0.5,
 
   setProjectName: (name) =>
     set((state) => ({ projectName: name, editRevision: state.editRevision + 1 })),
@@ -343,39 +446,164 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
     }),
   setViewMode: (viewMode) => set({ viewMode }),
   setWireColor: (wireColor) => set({ wireColor }),
+  setTheme: (theme) => {
+    try {
+      window.localStorage.setItem('circuit-studio-theme', theme);
+    } catch {
+      // ignore
+    }
+    set({ theme });
+  },
+  toggleTheme: () => {
+    const next: UiTheme = get().theme === 'dark' ? 'light' : 'dark';
+    get().setTheme(next);
+  },
+  setLibraryOpen: (open) => set({ libraryOpen: open }),
+  toggleLibrary: () => set((s) => ({ libraryOpen: !s.libraryOpen })),
+  setInspectorOpen: (open) => set({ inspectorOpen: open }),
+  toggleInspector: () => set((s) => ({ inspectorOpen: !s.inspectorOpen })),
+  setSplitRatio: (ratio) =>
+    set({ splitRatio: Math.max(0.22, Math.min(0.78, ratio)) }),
 
   startSimulation: () => {
     const state = get();
-    const result = solveCircuitDC(state.circuit, state.library);
+    const result = solveCircuitDC(state.circuit, state.library, {
+      arduinoPins: state.arduinoSnapshots,
+    });
     const errCount = result.warnings.filter((w) => w.severity === 'error').length;
     set({
       simulationRunning: true,
+      simulationPaused: false,
       simulationResult: result,
       status:
         errCount > 0
           ? {
               type: 'error',
-              text: `DC Simulation running with ${errCount} error(s) — check warnings.`,
+              text: `Simulation running with ${errCount} error(s) — check Diagnostics.`,
             }
           : {
               type: 'success',
-              text: 'DC Simulation running. Toggle switches or edit values to see live updates.',
+              text: 'Simulation running. Toggle switches or view Serial Monitor for live output.',
             },
+    });
+  },
+
+  pauseSimulation: () => {
+    const state = get();
+    if (!state.simulationRunning) return;
+    set({
+      simulationRunning: false,
+      simulationPaused: true,
+      status: { type: 'info', text: 'Simulation paused.' },
     });
   },
 
   stopSimulation: () =>
     set({
       simulationRunning: false,
+      simulationPaused: false,
       simulationResult: null,
-      status: { type: 'info', text: 'DC Simulation stopped.' },
+      arduinoSnapshots: {},
+      status: { type: 'info', text: 'Simulation stopped.' },
     }),
+
+  resetSimulation: () => {
+    const state = get();
+    const isActive = state.simulationRunning || state.simulationPaused;
+    const nextResult = isActive
+      ? solveCircuitDC(state.circuit, state.library)
+      : null;
+    set({
+      arduinoSnapshots: {},
+      serialLog: '',
+      simulationResult: nextResult,
+      simResetNonce: state.simResetNonce + 1,
+      status: { type: 'info', text: 'Arduino MCU reset.' },
+    });
+  },
 
   recomputeSimulation: () => {
     const state = get();
-    if (!state.simulationRunning) return;
-    set({ simulationResult: solveCircuitDC(state.circuit, state.library) });
+    if (!state.simulationRunning && !state.simulationPaused) return;
+    set({
+      simulationResult: solveCircuitDC(state.circuit, state.library, {
+        arduinoPins: state.arduinoSnapshots,
+      }),
+    });
   },
+
+  applyArduinoSnapshots: (snapshots) => {
+    const state = get();
+    if (!state.simulationRunning && !state.simulationPaused) return;
+    const result = solveCircuitDC(state.circuit, state.library, {
+      arduinoPins: snapshots,
+    });
+    set({
+      arduinoSnapshots: snapshots,
+      simulationResult: result,
+    });
+  },
+
+  appendSerialOutput: (text) =>
+    set((state) => {
+      const combined = state.serialLog + text;
+      // Keep the latest 16 KB of serial text to stay responsive
+      return {
+        serialLog: combined.length > 16384 ? combined.slice(combined.length - 16384) : combined,
+      };
+    }),
+
+  clearSerialLog: () => set({ serialLog: '' }),
+
+  loadArduinoFirmware: (instanceId, hex, fileName) => {
+    // Validate Intel HEX before accepting
+    const parsed = parseIntelHex(hex);
+    set((state) => ({
+      past: pushHistory(state.past, state.circuit),
+      future: [],
+      circuit: {
+        ...state.circuit,
+        instances: state.circuit.instances.map((inst) =>
+          inst.id === instanceId
+            ? {
+                ...inst,
+                properties: {
+                  ...inst.properties,
+                  firmwareHex: hex,
+                  firmwareFileName: fileName,
+                },
+              }
+            : inst
+        ),
+      },
+      editRevision: state.editRevision + 1,
+      status: {
+        type: 'success',
+        text: `Loaded "${fileName}" (${parsed.byteCount} bytes) onto Arduino.`,
+      },
+    }));
+  },
+
+  clearArduinoFirmware: (instanceId) =>
+    set((state) => ({
+      past: pushHistory(state.past, state.circuit),
+      future: [],
+      circuit: {
+        ...state.circuit,
+        instances: state.circuit.instances.map((inst) => {
+          if (inst.id !== instanceId) return inst;
+          const nextProps = { ...inst.properties };
+          delete nextProps.firmwareHex;
+          delete nextProps.firmwareFileName;
+          return {
+            ...inst,
+            properties: Object.keys(nextProps).length > 0 ? nextProps : undefined,
+          };
+        }),
+      },
+      editRevision: state.editRevision + 1,
+      status: { type: 'info', text: 'Cleared firmware from Arduino.' },
+    })),
 
   // History actions
   beginTransaction: () => {

@@ -3,6 +3,16 @@ import type {
   ComponentDefinition,
   ComponentInstance,
 } from '../types/circuit';
+import {
+  ARDUINO_UNO_PIN_MAP,
+  type ArduinoPinDrive,
+  type ArduinoPinSnapshot,
+} from './arduinoPinMap';
+
+export interface SolveCircuitOptions {
+  /** Live GPIO/PWM pin snapshots from running Arduino Uno instances, keyed by instanceId */
+  arduinoPins?: Record<string, ArduinoPinSnapshot>;
+}
 
 export type SimulationWarningCode =
   | 'short-circuit'
@@ -50,6 +60,8 @@ export interface ComponentSimResult {
   switchClosed?: boolean;
   /** Pin voltages keyed by pinId */
   pinVoltages: Record<string, number>;
+  /** Optional per-pin currents in Amperes (positive = sourcing out of pin; used for Arduino GPIO) */
+  pinCurrents?: Record<string, number>;
   /** True if any electrical limit was exceeded */
   limitExceeded: boolean;
   /** Short human-readable status note */
@@ -72,10 +84,12 @@ export interface SimulationResult {
   components: Record<string, ComponentSimResult>;
   /** Per-wire voltage/energized status keyed by wireId */
   wires: Record<string, WireSimResult>;
+  /** Resolved digital logic input levels (V_pin - V_gnd >= 2.5V) for each Arduino Uno instance */
+  arduinoDigitalInputs: Record<string, Record<string, boolean>>;
   warnings: SimulationWarning[];
 }
 
-// Electrical model constants (documented simplifications for Stage 2 DC solver)
+// Electrical model constants (documented simplifications for Stage 2/3 DC solver)
 export const LED_FORWARD_VOLTAGE_V = 2.0;
 export const LED_ON_RESISTANCE_OHM = 1.0;
 export const LED_OFF_RESISTANCE_OHM = 1e8;
@@ -86,6 +100,12 @@ export const DEFAULT_MOTOR_RESISTANCE_OHM = 15.0;
 export const MOTOR_NOMINAL_VOLTAGE_V = 6.0;
 export const MOTOR_NOMINAL_RPM = 3000;
 export const SHORT_CIRCUIT_CURRENT_A = 5.0;
+export const ARDUINO_IO_OUTPUT_IMPEDANCE_OHM = 25.0;
+export const ARDUINO_IO_PULLUP_OHM = 30_000.0;
+export const ARDUINO_IO_INPUT_LEAK_OHM = 10_000_000.0;
+export const ARDUINO_IO_RECOMMENDED_MA = 20.0;
+export const ARDUINO_IO_ABS_MAX_MA = 40.0;
+export const ARDUINO_LOGIC_HIGH_THRESHOLD_V = 2.5;
 const GMIN = 1e-11; // Minimal conductance to ground to prevent floating-node singularities
 
 type SupportedKind = ComponentSimResult['kind'];
@@ -129,6 +149,17 @@ interface SwitchSpec {
   n1: number;
   n2: number;
   closed: boolean;
+}
+
+interface ArduinoGpioSpec {
+  instanceId: string;
+  instanceLabel: string;
+  pinId: string;
+  pinLabel: string;
+  pinNet: number;
+  gndNet: number;
+  v5Net: number;
+  drive: ArduinoPinDrive;
 }
 
 export function pinKey(instanceId: string, pinId: string): string {
@@ -258,11 +289,13 @@ class UnionFind {
 
 /**
  * Pure, UI-independent steady-state DC circuit solver using Modified Nodal Analysis (MNA).
+ * Supports optional live Arduino Uno GPIO/PWM pin states from avr8js.
  * Never executes scripts from component definitions.
  */
 export function solveCircuitDC(
   circuit: CircuitData,
-  library: Record<string, ComponentDefinition>
+  library: Record<string, ComponentDefinition>,
+  options?: SolveCircuitOptions
 ): SimulationResult {
   const warnings: SimulationWarning[] = [];
   let warnCounter = 0;
@@ -329,9 +362,12 @@ export function solveCircuitDC(
   const leds: LedSpec[] = [];
   const motors: MotorSpec[] = [];
   const switches: SwitchSpec[] = [];
+  const arduinoGpios: ArduinoGpioSpec[] = [];
+  const arduinoGndNets = new Map<string, number>();
   const explicitGroundNets = new Set<number>();
   const batteryNegNets: number[] = [];
   const batteryPosNets = new Set<number>();
+  const arduinoPinsMap = options?.arduinoPins;
 
   for (const inst of circuit.instances) {
     const def = library[inst.componentId];
@@ -367,15 +403,20 @@ export function solveCircuitDC(
       const gndNet = getNet(inst.id, 'gnd1');
       const v5Net = getNet(inst.id, '5v');
       const v33Net = getNet(inst.id, '3v3');
+      arduinoGndNets.set(inst.id, gndNet);
+
       const hasGndWire = wiredPins.has(pinKey(inst.id, 'gnd1'));
       const has5vWire = wiredPins.has(pinKey(inst.id, '5v'));
       const has33vWire = wiredPins.has(pinKey(inst.id, '3v3'));
+      const hasAnyGpioWire = ARDUINO_UNO_PIN_MAP.some((m) =>
+        wiredPins.has(pinKey(inst.id, m.pinId))
+      );
 
-      if (hasGndWire || has5vWire || has33vWire) {
+      if (hasGndWire || has5vWire || has33vWire || hasAnyGpioWire) {
         explicitGroundNets.add(gndNet);
       }
 
-      // Only activate fixed supply rails that are part of the board (always stamp 5V & 3.3V relative to gnd1)
+      // Always stamp 5V & 3.3V rails relative to gnd1
       voltageSources.push({
         id: `${inst.id}:5v`,
         instanceId: inst.id,
@@ -402,6 +443,26 @@ export function solveCircuitDC(
           `${inst.label} power pin is wired, but ${inst.label} GND is not connected to the circuit.`,
           inst.id
         );
+      }
+
+      // Collect GPIO / PWM pin drives from live avr8js snapshot (if firmware is active)
+      const snapshot = arduinoPinsMap?.[inst.id];
+      if (snapshot) {
+        for (const mapping of ARDUINO_UNO_PIN_MAP) {
+          const drive = snapshot.pins[mapping.pinId];
+          if (!drive) continue;
+          const pinNet = getNet(inst.id, mapping.pinId);
+          arduinoGpios.push({
+            instanceId: inst.id,
+            instanceLabel: inst.label,
+            pinId: mapping.pinId,
+            pinLabel: mapping.label,
+            pinNet,
+            gndNet,
+            v5Net,
+            drive,
+          });
+        }
       }
     } else if (kind === 'resistor') {
       const n1 = getNet(inst.id, 'p1');
@@ -453,6 +514,7 @@ export function solveCircuitDC(
     islandUf.union(String(a), String(b));
   };
   for (const src of voltageSources) addIslandEdge(src.posNet, src.negNet);
+  for (const gpio of arduinoGpios) addIslandEdge(gpio.pinNet, gpio.gndNet);
   for (const r of resistors) addIslandEdge(r.n1, r.n2);
   for (const sw of switches) addIslandEdge(sw.n1, sw.n2);
   for (const led of leds) addIslandEdge(led.anodeNet, led.cathodeNet);
@@ -578,142 +640,240 @@ export function solveCircuitDC(
     }
   }
 
-  // Iterative piecewise-linear MNA solve (converges LED ON/OFF states)
+  // Iterative piecewise-linear MNA solve helper (converges LED ON/OFF states).
+  // `pwmPhase` controls how PWM pins are driven:
+  //  - 'avg': V = 5 * duty (used for node voltages & non-PWM steady state)
+  //  - 'high': V = 5.0 V (ON portion of PWM cycle)
+  //  - 'low':  V = 0.0 V (OFF portion of PWM cycle)
   const MAX_ITERS = 20;
-  let converged = true;
-  let nodeVoltages = new Array<number>(nextNetId).fill(0);
-  let sourceCurrents = new Map<string, number>();
+  const runMnaPass = (pwmPhase: 'avg' | 'high' | 'low') => {
+    const ledConducting = leds.map(() => false);
+    let passConverged = true;
+    let passNodeVoltages = new Array<number>(nextNetId).fill(0);
+    let passSourceCurrents = new Map<string, number>();
 
-  for (let iter = 0; iter < MAX_ITERS; iter++) {
-    const activeConductingLeds = leds.filter((l) => l.conducting);
-    // Each voltage source adds 1 current variable; each conducting LED adds 1 internal node?
-    // Even simpler: a conducting LED is a Norton equivalent of (Vf in series with R_on):
-    // Conductance G_on = 1 / R_on between anode and cathode, plus current source I_eq = Vf / R_on from cathode -> anode!
-    // Check: I_anode_to_cathode = (V_a - V_c) * G_on - Vf * G_on = (V_a - V_c - Vf) / R_on. Exact! No extra variables needed!
-    const numVs = filteredSources.length;
-    const dim = numNodeVars + numVs;
+    for (let iter = 0; iter < MAX_ITERS; iter++) {
+      const numVs = filteredSources.length;
+      const dim = numNodeVars + numVs;
 
-    const A: number[][] = Array.from({ length: dim }, () =>
-      new Array<number>(dim).fill(0)
-    );
-    const b: number[] = new Array<number>(dim).fill(0);
+      const A: number[][] = Array.from({ length: dim }, () =>
+        new Array<number>(dim).fill(0)
+      );
+      const b: number[] = new Array<number>(dim).fill(0);
 
-    const stampConductance = (n1: number, n2: number, g: number) => {
-      const i1 = netToVarIdx.get(n1);
-      const i2 = netToVarIdx.get(n2);
-      if (i1 !== undefined) A[i1][i1] += g;
-      if (i2 !== undefined) A[i2][i2] += g;
-      if (i1 !== undefined && i2 !== undefined) {
-        A[i1][i2] -= g;
-        A[i2][i1] -= g;
-      }
-    };
-
-    const stampCurrentSource = (fromNet: number, toNet: number, currentA: number) => {
-      // Current leaves fromNet and enters toNet
-      const iFrom = netToVarIdx.get(fromNet);
-      const iTo = netToVarIdx.get(toNet);
-      if (iFrom !== undefined) b[iFrom] -= currentA;
-      if (iTo !== undefined) b[iTo] += currentA;
-    };
-
-    // Tiny GMIN to ground on every non-ground net prevents singular matrix on floating islands
-    for (let i = 0; i < numNodeVars; i++) {
-      A[i][i] += GMIN;
-    }
-
-    // Stamp resistors
-    for (const r of resistors) {
-      stampConductance(r.n1, r.n2, 1 / r.resistanceOhm);
-    }
-
-    // Stamp switches
-    for (const sw of switches) {
-      const r = sw.closed
-        ? SWITCH_CLOSED_RESISTANCE_OHM
-        : SWITCH_OPEN_RESISTANCE_OHM;
-      stampConductance(sw.n1, sw.n2, 1 / r);
-    }
-
-    // Stamp DC motors
-    for (const m of motors) {
-      stampConductance(m.posNet, m.negNet, 1 / m.resistanceOhm);
-    }
-
-    // Stamp LEDs (piecewise-linear: OFF -> R_off; ON -> Vf in series with R_on)
-    for (const led of leds) {
-      if (led.conducting) {
-        const gOn = 1 / LED_ON_RESISTANCE_OHM;
-        stampConductance(led.anodeNet, led.cathodeNet, gOn);
-        // Norton equivalent: current Vf / R_on from cathode to anode
-        stampCurrentSource(led.cathodeNet, led.anodeNet, LED_FORWARD_VOLTAGE_V * gOn);
-      } else {
-        stampConductance(led.anodeNet, led.cathodeNet, 1 / LED_OFF_RESISTANCE_OHM);
-      }
-    }
-
-    // Stamp ideal voltage sources
-    for (let k = 0; k < numVs; k++) {
-      const src = filteredSources[k];
-      const vsIdx = numNodeVars + k;
-      const iPos = netToVarIdx.get(src.posNet);
-      const iNeg = netToVarIdx.get(src.negNet);
-      if (iPos !== undefined) {
-        A[iPos][vsIdx] += 1;
-        A[vsIdx][iPos] += 1;
-      }
-      if (iNeg !== undefined) {
-        A[iNeg][vsIdx] -= 1;
-        A[vsIdx][iNeg] -= 1;
-      }
-      b[vsIdx] = src.voltageV;
-    }
-
-    const sol = solveLinearSystem(A, b);
-    if (!sol) {
-      converged = false;
-      break;
-    }
-
-    // Extract net voltages
-    nodeVoltages = new Array<number>(nextNetId).fill(0);
-    for (const [net, idx] of netToVarIdx.entries()) {
-      nodeVoltages[net] = sol[idx];
-    }
-
-    // Extract voltage source currents (note: in MNA stamp above, sol[vsIdx] is current entering posNet from source -> delivered current is -sol[vsIdx])
-    sourceCurrents = new Map<string, number>();
-    for (let k = 0; k < numVs; k++) {
-      const src = filteredSources[k];
-      sourceCurrents.set(src.id, -sol[numNodeVars + k]);
-    }
-
-    // Update LED conducting states and check convergence
-    let changed = false;
-    for (const led of leds) {
-      const vAk = nodeVoltages[led.anodeNet] - nodeVoltages[led.cathodeNet];
-      if (!led.conducting) {
-        if (vAk > LED_FORWARD_VOLTAGE_V + 1e-4) {
-          led.conducting = true;
-          changed = true;
+      const stampConductance = (n1: number, n2: number, g: number) => {
+        const i1 = netToVarIdx.get(n1);
+        const i2 = netToVarIdx.get(n2);
+        if (i1 !== undefined) A[i1][i1] += g;
+        if (i2 !== undefined) A[i2][i2] += g;
+        if (i1 !== undefined && i2 !== undefined) {
+          A[i1][i2] -= g;
+          A[i2][i1] -= g;
         }
-      } else {
-        const iLed = (vAk - LED_FORWARD_VOLTAGE_V) / LED_ON_RESISTANCE_OHM;
-        if (iLed < -1e-6) {
-          led.conducting = false;
-          changed = true;
+      };
+
+      const stampCurrentSource = (fromNet: number, toNet: number, currentA: number) => {
+        const iFrom = netToVarIdx.get(fromNet);
+        const iTo = netToVarIdx.get(toNet);
+        if (iFrom !== undefined) b[iFrom] -= currentA;
+        if (iTo !== undefined) b[iTo] += currentA;
+      };
+
+      // Tiny GMIN to ground on every non-ground net prevents singular matrix on floating islands
+      for (let i = 0; i < numNodeVars; i++) {
+        A[i][i] += GMIN;
+      }
+
+      // Stamp resistors
+      for (const r of resistors) {
+        stampConductance(r.n1, r.n2, 1 / r.resistanceOhm);
+      }
+
+      // Stamp switches
+      for (const sw of switches) {
+        const r = sw.closed
+          ? SWITCH_CLOSED_RESISTANCE_OHM
+          : SWITCH_OPEN_RESISTANCE_OHM;
+        stampConductance(sw.n1, sw.n2, 1 / r);
+      }
+
+      // Stamp DC motors
+      for (const m of motors) {
+        stampConductance(m.posNet, m.negNet, 1 / m.resistanceOhm);
+      }
+
+      // Stamp Arduino GPIO / PWM pins (Thevenin -> Norton equivalent, no extra MNA variables)
+      for (const gpio of arduinoGpios) {
+        if (gpio.drive.mode === 'input') {
+          stampConductance(gpio.pinNet, gpio.gndNet, 1 / ARDUINO_IO_INPUT_LEAK_OHM);
+        } else if (gpio.drive.mode === 'input-pullup') {
+          // Internal ~30 kΩ pull-up resistor to 5V rail
+          stampConductance(gpio.pinNet, gpio.v5Net, 1 / ARDUINO_IO_PULLUP_OHM);
+        } else {
+          // Output or PWM pin: 25 Ω output driver to 0V..5V relative to gndNet
+          const vDrive =
+            gpio.drive.mode === 'pwm'
+              ? pwmPhase === 'high'
+                ? 5.0
+                : pwmPhase === 'low'
+                  ? 0.0
+                  : 5.0 * gpio.drive.duty
+              : gpio.drive.high
+                ? 5.0
+                : 0.0;
+          const gOut = 1 / ARDUINO_IO_OUTPUT_IMPEDANCE_OHM;
+          stampConductance(gpio.pinNet, gpio.gndNet, gOut);
+          if (vDrive !== 0) {
+            stampCurrentSource(gpio.gndNet, gpio.pinNet, vDrive * gOut);
+          }
         }
       }
+
+      // Stamp LEDs (piecewise-linear: OFF -> R_off; ON -> Vf in series with R_on)
+      for (let li = 0; li < leds.length; li++) {
+        const led = leds[li];
+        if (ledConducting[li]) {
+          const gOn = 1 / LED_ON_RESISTANCE_OHM;
+          stampConductance(led.anodeNet, led.cathodeNet, gOn);
+          stampCurrentSource(led.cathodeNet, led.anodeNet, LED_FORWARD_VOLTAGE_V * gOn);
+        } else {
+          stampConductance(led.anodeNet, led.cathodeNet, 1 / LED_OFF_RESISTANCE_OHM);
+        }
+      }
+
+      // Stamp ideal voltage sources
+      for (let k = 0; k < numVs; k++) {
+        const src = filteredSources[k];
+        const vsIdx = numNodeVars + k;
+        const iPos = netToVarIdx.get(src.posNet);
+        const iNeg = netToVarIdx.get(src.negNet);
+        if (iPos !== undefined) {
+          A[iPos][vsIdx] += 1;
+          A[vsIdx][iPos] += 1;
+        }
+        if (iNeg !== undefined) {
+          A[iNeg][vsIdx] -= 1;
+          A[vsIdx][iNeg] -= 1;
+        }
+        b[vsIdx] = src.voltageV;
+      }
+
+      const sol = solveLinearSystem(A, b);
+      if (!sol) {
+        passConverged = false;
+        break;
+      }
+
+      passNodeVoltages = new Array<number>(nextNetId).fill(0);
+      for (const [net, idx] of netToVarIdx.entries()) {
+        passNodeVoltages[net] = sol[idx];
+      }
+
+      passSourceCurrents = new Map<string, number>();
+      for (let k = 0; k < numVs; k++) {
+        const src = filteredSources[k];
+        passSourceCurrents.set(src.id, -sol[numNodeVars + k]);
+      }
+
+      let changed = false;
+      for (let li = 0; li < leds.length; li++) {
+        const led = leds[li];
+        const vAk = passNodeVoltages[led.anodeNet] - passNodeVoltages[led.cathodeNet];
+        if (!ledConducting[li]) {
+          if (vAk > LED_FORWARD_VOLTAGE_V + 1e-4) {
+            ledConducting[li] = true;
+            changed = true;
+          }
+        } else {
+          const iLed = (vAk - LED_FORWARD_VOLTAGE_V) / LED_ON_RESISTANCE_OHM;
+          if (iLed < -1e-6) {
+            ledConducting[li] = false;
+            changed = true;
+          }
+        }
+      }
+
+      if (!changed) {
+        passConverged = true;
+        break;
+      }
+      if (iter === MAX_ITERS - 1) {
+        passConverged = true;
+      }
     }
 
-    if (!changed) {
-      converged = true;
-      break;
-    }
-    if (iter === MAX_ITERS - 1) {
-      converged = activeConductingLeds.length >= 0;
-    }
+    return {
+      converged: passConverged,
+      nodeVoltages: passNodeVoltages,
+      sourceCurrents: passSourceCurrents,
+      ledConducting,
+    };
+  };
+
+  const pwmGpios = arduinoGpios.filter((g) => g.drive.mode === 'pwm');
+  const hasPwm = pwmGpios.length > 0;
+
+  const avgPass = runMnaPass('avg');
+  const highPass = hasPwm ? runMnaPass('high') : null;
+  const lowPass = hasPwm ? runMnaPass('low') : null;
+
+  const converged = avgPass.converged;
+  const nodeVoltages = avgPass.nodeVoltages;
+  const sourceCurrents = avgPass.sourceCurrents;
+  for (let li = 0; li < leds.length; li++) {
+    leds[li].conducting = avgPass.ledConducting[li];
   }
+
+  // Helper to find the single PWM pin driving a given component (e.g. LED) if any
+  const findDrivingPwmDuty = (netA: number, netB: number): number | null => {
+    if (!hasPwm) return null;
+    const pwmByNet = new Map<number, number>();
+    for (const g of pwmGpios) {
+      pwmByNet.set(g.pinNet, g.drive.duty);
+    }
+    // BFS through passive/switch/LED branches without crossing fixed supply rails or ground
+    const blockedNets = new Set<number>(groundNets);
+    for (const src of filteredSources) {
+      blockedNets.add(src.posNet);
+      blockedNets.add(src.negNet);
+    }
+    const adj = new Map<number, number[]>();
+    const addAdj = (u: number, v: number) => {
+      if (!adj.has(u)) adj.set(u, []);
+      if (!adj.has(v)) adj.set(v, []);
+      adj.get(u)!.push(v);
+      adj.get(v)!.push(u);
+    };
+    for (const r of resistors) addAdj(r.n1, r.n2);
+    for (const sw of switches) {
+      if (sw.closed) addAdj(sw.n1, sw.n2);
+    }
+    for (const l of leds) addAdj(l.anodeNet, l.cathodeNet);
+
+    const visited = new Set<number>();
+    const queue: number[] = [];
+    for (const start of [netA, netB]) {
+      if (!blockedNets.has(start) && !visited.has(start)) {
+        visited.add(start);
+        queue.push(start);
+      }
+    }
+    const foundDuties: number[] = [];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      const d = pwmByNet.get(cur);
+      if (d !== undefined) {
+        foundDuties.push(d);
+      }
+      for (const nxt of adj.get(cur) ?? []) {
+        if (!blockedNets.has(nxt) && !visited.has(nxt)) {
+          visited.add(nxt);
+          queue.push(nxt);
+        }
+      }
+    }
+    return foundDuties.length === 1 ? foundDuties[0] : null;
+  };
 
   // 6. Build pin voltage map
   const pinVoltages: Record<string, number> = {};
@@ -814,8 +974,63 @@ export function solveCircuitDC(
       const s33Short = shortedSourceIds.has(`${inst.id}:3v3`);
       const i5 = s5Short ? 999 : sourceCurrents.get(`${inst.id}:5v`) ?? 0;
       const i33 = s33Short ? 999 : sourceCurrents.get(`${inst.id}:3v3`) ?? 0;
-      const totalCurrentA = Math.abs(i5) + Math.abs(i33);
+
+      // Compute per-pin GPIO currents and check ATmega328P pin current limits (20 mA rec / 40 mA abs max)
+      const pinCurrents: Record<string, number> = {};
+      let gpioCurrentSumA = 0;
       let limitExceeded = s5Short || s33Short;
+
+      const instGpios = arduinoGpios.filter((g) => g.instanceId === inst.id);
+      for (const gpio of instGpios) {
+        if (gpio.drive.mode === 'input' || gpio.drive.mode === 'input-pullup') {
+          pinCurrents[gpio.pinId] = 0;
+          continue;
+        }
+        const computePinCurrent = (
+          voltages: number[],
+          vDrive: number
+        ): number => {
+          const vPinRel = voltages[gpio.pinNet] - voltages[gpio.gndNet];
+          return (vDrive - vPinRel) / ARDUINO_IO_OUTPUT_IMPEDANCE_OHM;
+        };
+
+        let avgCurrentA = 0;
+        let peakCurrentA = 0;
+        if (gpio.drive.mode === 'pwm' && highPass && lowPass) {
+          const iHigh = computePinCurrent(highPass.nodeVoltages, 5.0);
+          const iLow = computePinCurrent(lowPass.nodeVoltages, 0.0);
+          avgCurrentA = gpio.drive.duty * iHigh + (1 - gpio.drive.duty) * iLow;
+          peakCurrentA = Math.max(Math.abs(iHigh), Math.abs(iLow));
+        } else {
+          const vDrive = gpio.drive.high ? 5.0 : 0.0;
+          avgCurrentA = computePinCurrent(nodeVoltages, vDrive);
+          peakCurrentA = Math.abs(avgCurrentA);
+        }
+
+        pinCurrents[gpio.pinId] = Math.abs(avgCurrentA) < 1e-7 ? 0 : avgCurrentA;
+        gpioCurrentSumA += Math.abs(avgCurrentA);
+
+        const peakMa = peakCurrentA * 1000;
+        if (peakMa > ARDUINO_IO_ABS_MAX_MA + 0.1) {
+          limitExceeded = true;
+          pushWarning(
+            'limit-exceeded',
+            'error',
+            `${inst.label} pin ${gpio.pinLabel} current (${peakMa.toFixed(1)} mA) exceeds ATmega328P absolute max (${ARDUINO_IO_ABS_MAX_MA} mA)! Add a current-limiting resistor.`,
+            inst.id
+          );
+        } else if (peakMa > ARDUINO_IO_RECOMMENDED_MA + 0.1) {
+          limitExceeded = true;
+          pushWarning(
+            'limit-exceeded',
+            'warning',
+            `${inst.label} pin ${gpio.pinLabel} current (${peakMa.toFixed(1)} mA) exceeds recommended ${ARDUINO_IO_RECOMMENDED_MA} mA limit.`,
+            inst.id
+          );
+        }
+      }
+
+      const totalCurrentA = Math.abs(i5) + Math.abs(i33) + gpioCurrentSumA;
 
       if (!limitExceeded && totalCurrentA >= SHORT_CIRCUIT_CURRENT_A) {
         anyLowOhmShort = true;
@@ -827,7 +1042,8 @@ export function solveCircuitDC(
           inst.id
         );
       } else if (
-        !limitExceeded &&
+        !s5Short &&
+        !s33Short &&
         def?.electricalLimits.maxCurrentMa !== undefined &&
         totalCurrentA * 1000 > def.electricalLimits.maxCurrentMa + 1e-3
       ) {
@@ -840,6 +1056,7 @@ export function solveCircuitDC(
         );
       }
 
+      const hasFirmwareRunning = Boolean(arduinoPinsMap?.[inst.id]);
       components[inst.id] = {
         instanceId: inst.id,
         label: inst.label,
@@ -847,13 +1064,16 @@ export function solveCircuitDC(
         simulated: true,
         voltageV: 5.0,
         currentA: totalCurrentA < 1e-7 ? 0 : totalCurrentA,
-        powerW: Math.abs(5.0 * i5) + Math.abs(3.3 * i33),
+        powerW: Math.abs(5.0 * i5) + Math.abs(3.3 * i33) + 5.0 * gpioCurrentSumA,
         pinVoltages: localPins,
+        ...(instGpios.length > 0 ? { pinCurrents } : {}),
         limitExceeded,
         statusText:
           s5Short || s33Short
             ? 'SHORT CIRCUIT'
-            : `5V / 3.3V · ${(totalCurrentA * 1000).toFixed(1)} mA`,
+            : hasFirmwareRunning
+              ? `MCU · ${(totalCurrentA * 1000).toFixed(1)} mA`
+              : `5V / 3.3V · ${(totalCurrentA * 1000).toFixed(1)} mA`,
       };
     } else if (kind === 'resistor') {
       const rSpec = resistors.find((r) => r.instanceId === inst.id)!;
@@ -926,27 +1146,54 @@ export function solveCircuitDC(
           : 'OPEN',
       };
     } else if (kind === 'led') {
-      const ledSpec = leds.find((l) => l.instanceId === inst.id)!;
-      const vAk = (localPins['anode'] ?? 0) - (localPins['cathode'] ?? 0);
-      const currentA = ledSpec.conducting
-        ? Math.max(0, (vAk - LED_FORWARD_VOLTAGE_V) / LED_ON_RESISTANCE_OHM)
-        : 0;
+      const ledIdx = leds.findIndex((l) => l.instanceId === inst.id);
+      const ledSpec = leds[ledIdx]!;
+      const vAkAvg = (localPins['anode'] ?? 0) - (localPins['cathode'] ?? 0);
+      const pwmDuty = findDrivingPwmDuty(ledSpec.anodeNet, ledSpec.cathodeNet);
+
+      let currentA = 0;
+      let peakCurrentA = 0;
+      let vAk = vAkAvg;
+
+      if (pwmDuty !== null && highPass && lowPass) {
+        const vHigh =
+          highPass.nodeVoltages[ledSpec.anodeNet] -
+          highPass.nodeVoltages[ledSpec.cathodeNet];
+        const iHigh = highPass.ledConducting[ledIdx]
+          ? Math.max(0, (vHigh - LED_FORWARD_VOLTAGE_V) / LED_ON_RESISTANCE_OHM)
+          : 0;
+        const vLow =
+          lowPass.nodeVoltages[ledSpec.anodeNet] -
+          lowPass.nodeVoltages[ledSpec.cathodeNet];
+        const iLow = lowPass.ledConducting[ledIdx]
+          ? Math.max(0, (vLow - LED_FORWARD_VOLTAGE_V) / LED_ON_RESISTANCE_OHM)
+          : 0;
+        currentA = pwmDuty * iHigh + (1 - pwmDuty) * iLow;
+        peakCurrentA = Math.max(iHigh, iLow);
+        vAk = pwmDuty * vHigh + (1 - pwmDuty) * vLow;
+      } else {
+        currentA = ledSpec.conducting
+          ? Math.max(0, (vAkAvg - LED_FORWARD_VOLTAGE_V) / LED_ON_RESISTANCE_OHM)
+          : 0;
+        peakCurrentA = currentA;
+      }
+
       const powerW = Math.abs(vAk * currentA);
-      const ledLit = currentA >= 0.0005; // 0.5 mA visible glow threshold
+      const ledLit = currentA >= 0.0003; // 0.3 mA visible glow threshold (supports low-duty PWM)
       const ledBrightness = ledLit
-        ? Math.min(1, Math.max(0.15, currentA / LED_NOMINAL_CURRENT_A))
+        ? Math.min(1, Math.max(0.05, currentA / LED_NOMINAL_CURRENT_A))
         : 0;
       let limitExceeded = false;
 
       if (
         def?.electricalLimits.maxCurrentMa !== undefined &&
-        currentA * 1000 > def.electricalLimits.maxCurrentMa + 0.1
+        peakCurrentA * 1000 > def.electricalLimits.maxCurrentMa + 0.1
       ) {
         limitExceeded = true;
         pushWarning(
           'limit-exceeded',
           'error',
-          `${inst.label} overcurrent: ${(currentA * 1000).toFixed(1)} mA exceeds max ${def.electricalLimits.maxCurrentMa} mA! Add a current-limiting resistor.`,
+          `${inst.label} overcurrent: ${(peakCurrentA * 1000).toFixed(1)} mA exceeds max ${def.electricalLimits.maxCurrentMa} mA! Add a current-limiting resistor.`,
           inst.id
         );
       } else if (
@@ -971,6 +1218,7 @@ export function solveCircuitDC(
         );
       }
 
+      const pct = Math.round(ledBrightness * 100);
       components[inst.id] = {
         instanceId: inst.id,
         label: inst.label,
@@ -984,7 +1232,9 @@ export function solveCircuitDC(
         pinVoltages: localPins,
         limitExceeded,
         statusText: ledLit
-          ? `ON · ${vAk.toFixed(2)}V · ${(currentA * 1000).toFixed(1)} mA`
+          ? pwmDuty !== null
+            ? `PWM ${Math.round(pwmDuty * 100)}% · ${(currentA * 1000).toFixed(1)} mA`
+            : `ON (${pct}%) · ${(currentA * 1000).toFixed(1)} mA`
           : 'OFF',
       };
     } else if (kind === 'dc-motor') {
@@ -1085,7 +1335,7 @@ export function solveCircuitDC(
     }
   }
 
-  // 9. Build per-wire results
+  // 9. Build per-wire results & resolved Arduino digital inputs
   const wires: Record<string, WireSimResult> = {};
   for (const wire of circuit.wires) {
     const v = pinVoltages[pinKey(wire.from.instanceId, wire.from.pinId)] ?? 0;
@@ -1096,6 +1346,17 @@ export function solveCircuitDC(
     };
   }
 
+  const arduinoDigitalInputs: Record<string, Record<string, boolean>> = {};
+  for (const [instId, gndNet] of arduinoGndNets.entries()) {
+    const vGnd = nodeVoltages[gndNet] ?? 0;
+    const inputs: Record<string, boolean> = {};
+    for (const mapping of ARDUINO_UNO_PIN_MAP) {
+      const vPin = pinVoltages[pinKey(instId, mapping.pinId)] ?? vGnd;
+      inputs[mapping.pinId] = vPin - vGnd >= ARDUINO_LOGIC_HIGH_THRESHOLD_V;
+    }
+    arduinoDigitalInputs[instId] = inputs;
+  }
+
   const hasError = warnings.some((w) => w.severity === 'error');
   return {
     valid: converged && !hasError,
@@ -1104,6 +1365,7 @@ export function solveCircuitDC(
     pinVoltages,
     components,
     wires,
+    arduinoDigitalInputs,
     warnings,
   };
 }

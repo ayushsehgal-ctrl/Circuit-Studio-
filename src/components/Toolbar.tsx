@@ -2,6 +2,27 @@ import { useRef } from 'react';
 import { exportProjectToCsp, importProjectFromCsp } from '../formats/csp';
 import { WIRE_COLORS, useCircuitStore } from '../store/useCircuitStore';
 import { downloadUint8Array, readFileAsUint8Array } from '../utils/download';
+import {
+  BoltIcon,
+  CubeIcon,
+  FilePlusIcon,
+  FolderOpenIcon,
+  MoonIcon,
+  PackageIcon,
+  PanelLeftIcon,
+  PanelRightIcon,
+  PauseIcon,
+  PlayIcon,
+  RedoIcon,
+  ResetIcon,
+  RotateIcon,
+  SaveIcon,
+  SparklesIcon,
+  StopIcon,
+  SunIcon,
+  TrashIcon,
+  UndoIcon,
+} from './Icons';
 
 export function Toolbar({
   onOpenImportCsc,
@@ -23,12 +44,21 @@ export function Toolbar({
   const canUndo = useCircuitStore((s) => s.past.length > 0);
   const canRedo = useCircuitStore((s) => s.future.length > 0);
   const simulationRunning = useCircuitStore((s) => s.simulationRunning);
+  const simulationPaused = useCircuitStore((s) => s.simulationPaused);
+  const theme = useCircuitStore((s) => s.theme);
+  const libraryOpen = useCircuitStore((s) => s.libraryOpen);
+  const inspectorOpen = useCircuitStore((s) => s.inspectorOpen);
 
   const setProjectName = useCircuitStore((s) => s.setProjectName);
   const setViewMode = useCircuitStore((s) => s.setViewMode);
   const setWireColor = useCircuitStore((s) => s.setWireColor);
+  const toggleTheme = useCircuitStore((s) => s.toggleTheme);
+  const toggleLibrary = useCircuitStore((s) => s.toggleLibrary);
+  const toggleInspector = useCircuitStore((s) => s.toggleInspector);
   const startSimulation = useCircuitStore((s) => s.startSimulation);
+  const pauseSimulation = useCircuitStore((s) => s.pauseSimulation);
   const stopSimulation = useCircuitStore((s) => s.stopSimulation);
+  const resetSimulation = useCircuitStore((s) => s.resetSimulation);
   const undo = useCircuitStore((s) => s.undo);
   const redo = useCircuitStore((s) => s.redo);
   const rotateInstance = useCircuitStore((s) => s.rotateInstance);
@@ -89,8 +119,14 @@ export function Toolbar({
 
   return (
     <header className="toolbar">
+      {/* Brand + Project Name */}
       <div className="toolbar-group brand-group">
-        <span className="brand-badge">⚡ Circuit Studio</span>
+        <span className="brand-badge">
+          <span className="brand-icon">
+            <BoltIcon size={14} />
+          </span>
+          <span className="brand-text">Circuit Studio</span>
+        </span>
         <input
           className="project-name-input"
           value={projectName}
@@ -99,21 +135,29 @@ export function Toolbar({
         />
       </div>
 
-      <div className="toolbar-group">
-        <button className="btn small secondary" onClick={newProject}>
-          New
+      <div className="toolbar-divider" />
+
+      {/* File Group */}
+      <div className="toolbar-group" role="group" aria-label="Project files">
+        <button className="btn toolbar-btn secondary" onClick={newProject} title="New empty project">
+          <FilePlusIcon size={14} />
+          <span className="btn-label">New</span>
         </button>
-        <button className="btn small secondary" onClick={loadStarterDemo}>
-          Demo
-        </button>
-        <button className="btn small primary" onClick={handleSaveCsp}>
-          Save .csp
+        <button className="btn toolbar-btn secondary" onClick={loadStarterDemo} title="Load Arduino starter demo">
+          <SparklesIcon size={14} />
+          <span className="btn-label">Demo</span>
         </button>
         <button
-          className="btn small secondary"
+          className="btn toolbar-btn secondary"
           onClick={() => openFileRef.current?.click()}
+          title="Open .csp project file"
         >
-          Open .csp
+          <FolderOpenIcon size={14} />
+          <span className="btn-label">Open</span>
+        </button>
+        <button className="btn toolbar-btn secondary" onClick={handleSaveCsp} title="Save self-contained .csp project">
+          <SaveIcon size={14} />
+          <span className="btn-label">Save</span>
         </button>
         <input
           ref={openFileRef}
@@ -124,60 +168,52 @@ export function Toolbar({
         />
       </div>
 
-      <div className="toolbar-group">
-        <button className="btn small accent" onClick={onOpenImportCsc}>
-          Import .csc
+      <div className="toolbar-divider" />
+
+      {/* Import Group */}
+      <div className="toolbar-group" role="group" aria-label="Import components">
+        <button className="btn toolbar-btn secondary" onClick={onOpenImportCsc} title="Import .csc component package">
+          <PackageIcon size={14} />
+          <span className="btn-label">.csc</span>
         </button>
-        <button className="btn small accent" onClick={onOpenImportModel}>
-          Import 3D Model
+        <button className="btn toolbar-btn secondary" onClick={onOpenImportModel} title="Import 3D model (.glb/.obj/.stl)">
+          <CubeIcon size={14} />
+          <span className="btn-label">3D</span>
         </button>
       </div>
 
-      <div className="toolbar-group">
-        {simulationRunning ? (
-          <button
-            className="btn small danger"
-            onClick={stopSimulation}
-            title="Stop DC simulation"
-          >
-            ■ Stop
-          </button>
-        ) : (
-          <button
-            className="btn small sim-run"
-            onClick={startSimulation}
-            title="Run steady-state DC simulation"
-          >
-            ▶ Run DC
-          </button>
-        )}
-      </div>
+      <div className="toolbar-divider" />
 
-      <div className="toolbar-group">
+      {/* Edit Group */}
+      <div className="toolbar-group" role="group" aria-label="Edit actions">
         <button
-          className="btn small secondary"
+          className="btn toolbar-btn icon-only secondary"
           disabled={!canUndo}
           onClick={undo}
           title="Undo (Ctrl+Z)"
+          aria-label="Undo"
         >
-          ↶ Undo
+          <UndoIcon size={14} />
         </button>
         <button
-          className="btn small secondary"
+          className="btn toolbar-btn icon-only secondary"
           disabled={!canRedo}
           onClick={redo}
           title="Redo (Ctrl+Shift+Z)"
+          aria-label="Redo"
         >
-          ↷ Redo
+          <RedoIcon size={14} />
         </button>
-      </div>
 
-      <div className="toolbar-group">
         <label className="wire-color-picker" title="Active wire color">
-          <span>Wire:</span>
+          <span
+            className="wire-color-dot"
+            style={{ backgroundColor: wireColor }}
+          />
           <select
             value={wireColor}
             onChange={(e) => setWireColor(e.target.value)}
+            aria-label="Wire color"
           >
             {WIRE_COLORS.map((c) => (
               <option key={c.value} value={c.value}>
@@ -188,39 +224,117 @@ export function Toolbar({
         </label>
 
         {pendingWireStart && (
-          <button className="btn small warning" onClick={cancelPendingWire}>
+          <button className="btn toolbar-btn warning" onClick={cancelPendingWire}>
             Cancel Wire
           </button>
         )}
 
         <button
-          className="btn small secondary"
+          className="btn toolbar-btn icon-only secondary"
           disabled={!selectedInstanceId}
           onClick={() => selectedInstanceId && rotateInstance(selectedInstanceId, 90)}
           title="Rotate selected component +90° (R)"
+          aria-label="Rotate 90 degrees"
         >
-          Rotate 90°
+          <RotateIcon size={14} />
         </button>
         <button
-          className="btn small danger"
+          className="btn toolbar-btn icon-only danger-ghost"
           disabled={!selectedInstanceId && !selectedWireId}
           onClick={deleteSelection}
           title="Delete selected item (Del)"
+          aria-label="Delete selection"
         >
-          Delete
+          <TrashIcon size={14} />
         </button>
       </div>
 
-      <div className="toolbar-group view-switcher">
-        {(['split', '2d', '3d'] as const).map((mode) => (
+      <div className="toolbar-spacer" />
+
+      {/* Simulation Group (Primary CTA) */}
+      <div className="toolbar-group sim-group" role="group" aria-label="Simulation controls">
+        {simulationRunning ? (
           <button
-            key={mode}
-            className={`btn small ${viewMode === mode ? 'primary' : 'secondary'}`}
-            onClick={() => setViewMode(mode)}
+            className="btn sim-cta warning"
+            onClick={pauseSimulation}
+            title="Pause simulation"
           >
-            {mode.toUpperCase()}
+            <PauseIcon size={14} />
+            <span>Pause</span>
           </button>
-        ))}
+        ) : (
+          <button
+            className="btn sim-cta sim-run"
+            onClick={startSimulation}
+            title={simulationPaused ? 'Resume simulation' : 'Run DC & Arduino simulation'}
+          >
+            <PlayIcon size={14} />
+            <span>{simulationPaused ? 'Resume' : 'Run'}</span>
+          </button>
+        )}
+        <button
+          className="btn toolbar-btn icon-only secondary"
+          onClick={resetSimulation}
+          disabled={!simulationRunning && !simulationPaused}
+          title="Reset Arduino MCU and Serial Monitor"
+          aria-label="Reset simulation"
+        >
+          <ResetIcon size={14} />
+        </button>
+        {(simulationRunning || simulationPaused) && (
+          <button
+            className="btn toolbar-btn danger"
+            onClick={stopSimulation}
+            title="Stop simulation"
+          >
+            <StopIcon size={13} />
+            <span className="btn-label">Stop</span>
+          </button>
+        )}
+      </div>
+
+      <div className="toolbar-divider" />
+
+      {/* View Mode, Sidebar Toggles, Theme */}
+      <div className="toolbar-group" role="group" aria-label="Workspace layout">
+        <div className="segmented-control">
+          {(['split', '2d', '3d'] as const).map((mode) => (
+            <button
+              key={mode}
+              className={`seg-btn ${viewMode === mode ? 'active' : ''}`}
+              onClick={() => setViewMode(mode)}
+            >
+              {mode === 'split' ? 'Split' : mode.toUpperCase()}
+            </button>
+          ))}
+        </div>
+
+        <button
+          className={`btn toolbar-btn icon-only ${libraryOpen ? 'active-toggle' : 'secondary'}`}
+          onClick={toggleLibrary}
+          title={libraryOpen ? 'Collapse Component Library' : 'Expand Component Library'}
+          aria-label="Toggle Component Library"
+        >
+          <PanelLeftIcon size={15} />
+        </button>
+
+        <button
+          className={`btn toolbar-btn icon-only ${inspectorOpen ? 'active-toggle' : 'secondary'}`}
+          onClick={toggleInspector}
+          title={inspectorOpen ? 'Collapse Inspector' : 'Expand Inspector'}
+          aria-label="Toggle Inspector"
+        >
+          <PanelRightIcon size={15} />
+        </button>
+
+        <button
+          className="btn toolbar-btn icon-only secondary"
+          onClick={toggleTheme}
+          title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+          aria-label="Toggle color theme"
+        >
+          {theme === 'dark' ? <SunIcon size={15} /> : <MoonIcon size={15} />}
+        </button>
       </div>
     </header>
   );

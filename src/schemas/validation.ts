@@ -144,10 +144,14 @@ export const ComponentDefinitionSchema = z.object({
   isBuiltin: z.boolean().optional(),
 });
 
+export const MAX_HEX_FILE_BYTES = 512 * 1024; // 512 KB max Intel HEX text
+
 export const ComponentInstancePropertiesSchema = z.object({
   voltageV: z.number().finite().positive().max(1000).optional(),
   resistanceOhm: z.number().finite().positive().max(1e9).optional(),
   closed: z.boolean().optional(),
+  firmwareHex: z.string().max(MAX_HEX_FILE_BYTES).optional(),
+  firmwareFileName: z.string().min(1).max(255).optional(),
 });
 
 export const ComponentInstanceSchema = z.object({

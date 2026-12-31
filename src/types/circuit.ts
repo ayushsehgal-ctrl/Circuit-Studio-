@@ -132,6 +132,10 @@ export interface ComponentInstanceProperties {
   resistanceOhm?: number;
   /** Switch state: true = closed (conducting), false = open */
   closed?: boolean;
+  /** Loaded Intel HEX firmware content (for Arduino Uno) */
+  firmwareHex?: string;
+  /** Original filename of loaded firmware (e.g. "blink.ino.hex") */
+  firmwareFileName?: string;
 }
 
 export interface ComponentInstance {

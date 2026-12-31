@@ -5,7 +5,7 @@ const ARDUINO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-34 -26.5 
   <rect x="-36" y="-18" width="12" height="12" rx="1" fill="#94a3b8" stroke="#cbd5e1" stroke-width="0.6"/>
   <rect x="-35" y="10" width="13" height="9" rx="1" fill="#1e293b" stroke="#475569" stroke-width="0.6"/>
   <rect x="-6" y="-6" width="28" height="10" rx="1" fill="#0f172a" stroke="#64748b" stroke-width="0.6"/>
-  <rect x="-12" y="-25" width="42" height="4" rx="0.5" fill="#0f172a"/>
+  <rect x="-15" y="-25" width="47" height="4" rx="0.5" fill="#0f172a"/>
   <rect x="-12" y="21" width="42" height="4" rx="0.5" fill="#0f172a"/>
   <text x="6" y="10" text-anchor="middle" font-family="sans-serif" font-size="4.5" font-weight="bold" fill="#e0f2fe">ARDUINO UNO</text>
 </svg>`;
@@ -63,12 +63,18 @@ export const BUILTIN_COMPONENTS: ComponentDefinition[] = [
       notes: 'Recommended input 7–12V; logic level 5V (20 mA per I/O pin).',
     },
     pins: [
-      { id: 'd13', name: 'D13', type: 'digital', position2D: { x: -8, y: -23 }, position3D: { x: -8, y: 11, z: -23 } },
-      { id: 'd12', name: 'D12', type: 'digital', position2D: { x: -2, y: -23 }, position3D: { x: -2, y: 11, z: -23 } },
-      { id: 'd11', name: 'D11~', type: 'pwm', position2D: { x: 4, y: -23 }, position3D: { x: 4, y: 11, z: -23 } },
-      { id: 'd10', name: 'D10~', type: 'pwm', position2D: { x: 10, y: -23 }, position3D: { x: 10, y: 11, z: -23 } },
-      { id: 'd9', name: 'D9~', type: 'pwm', position2D: { x: 16, y: -23 }, position3D: { x: 16, y: 11, z: -23 } },
-      { id: 'd8', name: 'D8', type: 'digital', position2D: { x: 22, y: -23 }, position3D: { x: 22, y: 11, z: -23 } },
+      { id: 'd13', name: 'D13', type: 'digital', position2D: { x: -13, y: -23 }, position3D: { x: -13, y: 11, z: -23 } },
+      { id: 'd12', name: 'D12', type: 'digital', position2D: { x: -9, y: -23 }, position3D: { x: -9, y: 11, z: -23 } },
+      { id: 'd11', name: 'D11~', type: 'pwm', position2D: { x: -5, y: -23 }, position3D: { x: -5, y: 11, z: -23 } },
+      { id: 'd10', name: 'D10~', type: 'pwm', position2D: { x: -1, y: -23 }, position3D: { x: -1, y: 11, z: -23 } },
+      { id: 'd9', name: 'D9~', type: 'pwm', position2D: { x: 3, y: -23 }, position3D: { x: 3, y: 11, z: -23 } },
+      { id: 'd8', name: 'D8', type: 'digital', position2D: { x: 7, y: -23 }, position3D: { x: 7, y: 11, z: -23 } },
+      { id: 'd7', name: 'D7', type: 'digital', position2D: { x: 11, y: -23 }, position3D: { x: 11, y: 11, z: -23 } },
+      { id: 'd6', name: 'D6~', type: 'pwm', position2D: { x: 15, y: -23 }, position3D: { x: 15, y: 11, z: -23 } },
+      { id: 'd5', name: 'D5~', type: 'pwm', position2D: { x: 19, y: -23 }, position3D: { x: 19, y: 11, z: -23 } },
+      { id: 'd4', name: 'D4', type: 'digital', position2D: { x: 23, y: -23 }, position3D: { x: 23, y: 11, z: -23 } },
+      { id: 'd3', name: 'D3~', type: 'pwm', position2D: { x: 27, y: -23 }, position3D: { x: 27, y: 11, z: -23 } },
+      { id: 'd2', name: 'D2', type: 'digital', position2D: { x: 31, y: -23 }, position3D: { x: 31, y: 11, z: -23 } },
       { id: '5v', name: '5V', type: 'power', position2D: { x: -8, y: 23 }, position3D: { x: -8, y: 11, z: 23 } },
       { id: 'gnd1', name: 'GND', type: 'ground', position2D: { x: -2, y: 23 }, position3D: { x: -2, y: 11, z: 23 } },
       { id: '3v3', name: '3.3V', type: 'power', position2D: { x: 4, y: 23 }, position3D: { x: 4, y: 11, z: 23 } },

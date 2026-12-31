@@ -1,15 +1,20 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import type { PointerEvent as ReactPointerEvent } from 'react';
 import { Editor2D } from './components/Editor2D';
 import { Editor3D } from './components/Editor3D';
 import { ImportCscModal } from './components/ImportCscModal';
 import { ImportModelModal } from './components/ImportModelModal';
 import { InspectorSidebar, LibrarySidebar } from './components/Sidebars';
 import { Toolbar } from './components/Toolbar';
+import { useAvrSimulation } from './simulation/useAvrSimulation';
 import { useCircuitStore } from './store/useCircuitStore';
 import './App.css';
 
 export function App() {
   const viewMode = useCircuitStore((s) => s.viewMode);
+  const theme = useCircuitStore((s) => s.theme);
+  const splitRatio = useCircuitStore((s) => s.splitRatio);
+  const setSplitRatio = useCircuitStore((s) => s.setSplitRatio);
   const status = useCircuitStore((s) => s.status);
   const setStatus = useCircuitStore((s) => s.setStatus);
   const selectedInstanceId = useCircuitStore((s) => s.selectedInstanceId);
@@ -23,6 +28,7 @@ export function App() {
   const pendingAutosave = useCircuitStore((s) => s.pendingAutosave);
   const editRevision = useCircuitStore((s) => s.editRevision);
   const simulationRunning = useCircuitStore((s) => s.simulationRunning);
+  const simulationPaused = useCircuitStore((s) => s.simulationPaused);
   const circuit = useCircuitStore((s) => s.circuit);
   const library = useCircuitStore((s) => s.library);
   const hydrateFromStorage = useCircuitStore((s) => s.hydrateFromStorage);
@@ -31,8 +37,17 @@ export function App() {
   const dismissAutosave = useCircuitStore((s) => s.dismissAutosave);
   const recomputeSimulation = useCircuitStore((s) => s.recomputeSimulation);
 
+  const { sendSerialText } = useAvrSimulation();
+
   const [showImportCsc, setShowImportCsc] = useState(false);
   const [showImportModel, setShowImportModel] = useState(false);
+  const [isResizingSplit, setIsResizingSplit] = useState(false);
+  const editorsRef = useRef<HTMLElement | null>(null);
+
+  // Sync theme attribute on root element for modals & scrollbars
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
 
   // Hydrate custom library and check for autosaved project on startup
   useEffect(() => {
@@ -41,9 +56,9 @@ export function App() {
 
   // Keep live DC simulation synchronized whenever circuit or library edits occur
   useEffect(() => {
-    if (!simulationRunning) return;
+    if (!simulationRunning && !simulationPaused) return;
     recomputeSimulation();
-  }, [simulationRunning, circuit, library, recomputeSimulation]);
+  }, [simulationRunning, simulationPaused, circuit, library, recomputeSimulation]);
 
   // Debounced autosave whenever the user edits the open project (after hydration & once any restore prompt is resolved)
   useEffect(() => {
@@ -120,8 +135,29 @@ export function App() {
     undo,
   ]);
 
+  function onDividerPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
+    e.preventDefault();
+    setIsResizingSplit(true);
+    e.currentTarget.setPointerCapture(e.pointerId);
+  }
+
+  function onDividerPointerMove(e: ReactPointerEvent<HTMLDivElement>) {
+    if (!isResizingSplit || !editorsRef.current) return;
+    const rect = editorsRef.current.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const nextRatio = (e.clientX - rect.left) / rect.width;
+    setSplitRatio(nextRatio);
+  }
+
+  function onDividerPointerUp(e: ReactPointerEvent<HTMLDivElement>) {
+    setIsResizingSplit(false);
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  }
+
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${isResizingSplit ? 'is-resizing' : ''}`} data-theme={theme}>
       <Toolbar
         onOpenImportCsc={() => setShowImportCsc(true)}
         onOpenImportModel={() => setShowImportModel(true)}
@@ -172,12 +208,40 @@ export function App() {
           onOpenImportModel={() => setShowImportModel(true)}
         />
 
-        <main className={`editors-container mode-${viewMode}`}>
-          {(viewMode === 'split' || viewMode === '2d') && <Editor2D />}
-          {(viewMode === 'split' || viewMode === '3d') && <Editor3D />}
+        <main ref={editorsRef} className={`editors-container mode-${viewMode}`}>
+          {viewMode === 'split' ? (
+            <>
+              <div
+                className="split-pane"
+                style={{ flex: `0 0 calc(${(splitRatio * 100).toFixed(2)}% - 3px)` }}
+              >
+                <Editor2D />
+              </div>
+              <div
+                className={`split-divider ${isResizingSplit ? 'dragging' : ''}`}
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize 2D and 3D panes"
+                title="Drag to resize · Double-click to reset 50/50"
+                onPointerDown={onDividerPointerDown}
+                onPointerMove={onDividerPointerMove}
+                onPointerUp={onDividerPointerUp}
+                onDoubleClick={() => setSplitRatio(0.5)}
+              >
+                <span className="split-divider-grip" />
+              </div>
+              <div className="split-pane" style={{ flex: '1 1 0' }}>
+                <Editor3D />
+              </div>
+            </>
+          ) : viewMode === '2d' ? (
+            <Editor2D />
+          ) : (
+            <Editor3D />
+          )}
         </main>
 
-        <InspectorSidebar />
+        <InspectorSidebar onSendSerial={sendSerialText} />
       </div>
 
       {showImportCsc && (

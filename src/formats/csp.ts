@@ -136,6 +136,14 @@ export async function exportProjectToCsp(
   ProjectManifestSchema.parse(manifest);
   CircuitDataSchema.parse(input.circuit);
 
+  // Also bundle each Arduino instance's firmware .hex as a readable file under firmware/
+  for (const inst of input.circuit.instances) {
+    if (inst.properties?.firmwareHex) {
+      const hexPath = `firmware/${sanitizeFileSegment(inst.id)}.hex`;
+      zip.file(hexPath, inst.properties.firmwareHex);
+    }
+  }
+
   zip.file('manifest.json', JSON.stringify(manifest, null, 2));
   zip.file('circuit.json', JSON.stringify(input.circuit, null, 2));
 
@@ -296,12 +304,23 @@ export async function importProjectFromCsp(
     componentMap.set(def.id, def);
   }
 
-  // 4. Verify every instance references a bundled component
+  // 4. Verify every instance references a bundled component & hydrate any external firmware/<id>.hex
   for (const inst of circuit.instances) {
     if (!componentMap.has(inst.componentId)) {
       throw new Error(
         `Invalid .csp project: instance "${inst.label}" references missing component "${inst.componentId}".`
       );
+    }
+    if (!inst.properties?.firmwareHex) {
+      const hexPath = `firmware/${sanitizeFileSegment(inst.id)}.hex`;
+      const hexBytes = entries.get(hexPath);
+      if (hexBytes) {
+        inst.properties = {
+          ...inst.properties,
+          firmwareHex: decodeUtf8(hexBytes),
+          firmwareFileName: inst.properties?.firmwareFileName ?? `${inst.label}.hex`,
+        };
+      }
     }
   }
 

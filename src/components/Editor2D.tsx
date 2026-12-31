@@ -1,8 +1,9 @@
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from 'react';
 import { useCircuitStore } from '../store/useCircuitStore';
 import type { PinType, Vec2 } from '../types/circuit';
 import { findPin, getPinWorld2D } from '../utils/geometry';
+import { getCircuitBounds2D, routeCircuitWires } from '../utils/wireRouting';
 
 const PIN_COLORS: Record<PinType, string> = {
   power: '#ef4444',
@@ -11,8 +12,19 @@ const PIN_COLORS: Record<PinType, string> = {
   analog: '#a855f7',
   pwm: '#10b981',
   communication: '#f59e0b',
-  passive: '#facc15',
+  passive: '#f59e0b',
 };
+
+const KEY_ARDUINO_PIN_IDS = new Set([
+  'd13',
+  'd9',
+  'd8',
+  'd2',
+  '5v',
+  'gnd1',
+  '3v3',
+  'a0',
+]);
 
 function svgToDataUri(svg: string): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
@@ -21,11 +33,14 @@ function svgToDataUri(svg: string): string {
 export function Editor2D() {
   const circuit = useCircuitStore((s) => s.circuit);
   const library = useCircuitStore((s) => s.library);
+  const theme = useCircuitStore((s) => s.theme);
   const selectedInstanceId = useCircuitStore((s) => s.selectedInstanceId);
   const selectedWireId = useCircuitStore((s) => s.selectedWireId);
   const pendingWireStart = useCircuitStore((s) => s.pendingWireStart);
   const wireColor = useCircuitStore((s) => s.wireColor);
   const simulationRunning = useCircuitStore((s) => s.simulationRunning);
+  const simulationPaused = useCircuitStore((s) => s.simulationPaused);
+  const simulationActive = simulationRunning || simulationPaused;
   const simulationResult = useCircuitStore((s) => s.simulationResult);
 
   const selectInstance = useCircuitStore((s) => s.selectInstance);
@@ -38,7 +53,7 @@ export function Editor2D() {
   const cancelPendingWire = useCircuitStore((s) => s.cancelPendingWire);
 
   const svgRef = useRef<SVGSVGElement | null>(null);
-  const [viewBox, setViewBox] = useState({ x: -110, y: -75, w: 220, h: 150 });
+  const [viewBox, setViewBox] = useState({ x: -105, y: -72, w: 205, h: 145 });
   const [mouseWorld, setMouseWorld] = useState<Vec2>({ x: 0, y: 0 });
   const [hoveredPin, setHoveredPin] = useState<{
     label: string;
@@ -61,6 +76,83 @@ export function Editor2D() {
     }
     return map;
   }, [library]);
+
+  // Compute obstacle-avoiding orthogonal wire paths with exact pin endpoints
+  const routedWires = useMemo(
+    () => routeCircuitWires(circuit.instances, circuit.wires, library),
+    [circuit.instances, circuit.wires, library]
+  );
+
+  // Track connected wire count per pin so multi-wire junctions show a clean solder dot
+  const pinWireCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const w of circuit.wires) {
+      const k1 = `${w.from.instanceId}:${w.from.pinId}`;
+      const k2 = `${w.to.instanceId}:${w.to.pinId}`;
+      counts.set(k1, (counts.get(k1) ?? 0) + 1);
+      counts.set(k2, (counts.get(k2) ?? 0) + 1);
+    }
+    return counts;
+  }, [circuit.wires]);
+
+  const fitViewToCircuit = useCallback(() => {
+    const bounds = getCircuitBounds2D(circuit.instances, library, routedWires);
+    const padX = 14;
+    const padY = 14;
+    const bw = Math.max(80, bounds.maxX - bounds.minX + padX * 2);
+    const bh = Math.max(60, bounds.maxY - bounds.minY + padY * 2);
+    const cx = (bounds.minX + bounds.maxX) / 2;
+    const cy = (bounds.minY + bounds.maxY) / 2;
+
+    const svg = svgRef.current;
+    const aspect =
+      svg && svg.clientHeight > 0 ? svg.clientWidth / svg.clientHeight : 1.35;
+
+    let vw = bw;
+    let vh = bh;
+    if (vw / vh > aspect) {
+      vh = vw / aspect;
+    } else {
+      vw = vh * aspect;
+    }
+
+    setViewBox({
+      x: cx - vw / 2,
+      y: cy - vh / 2,
+      w: vw,
+      h: vh,
+    });
+  }, [circuit.instances, library, routedWires]);
+
+  // Fit on initial mount and when instance set changes significantly (e.g. loading a project)
+  const circuitSignature = useMemo(
+    () => circuit.instances.map((i) => i.id).join(','),
+    [circuit.instances]
+  );
+  const lastFittedSigRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (lastFittedSigRef.current === circuitSignature) return;
+    lastFittedSigRef.current = circuitSignature;
+    const id = window.requestAnimationFrame(() => {
+      fitViewToCircuit();
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [circuitSignature, fitViewToCircuit]);
+
+  function zoomBy(factor: number) {
+    setViewBox((vb) => {
+      const nextW = Math.max(40, Math.min(800, vb.w * factor));
+      const nextH = Math.max(30, Math.min(600, vb.h * factor));
+      const cx = vb.x + vb.w / 2;
+      const cy = vb.y + vb.h / 2;
+      return {
+        x: cx - nextW / 2,
+        y: cy - nextH / 2,
+        w: nextW,
+        h: nextH,
+      };
+    });
+  }
 
   function clientToWorld(clientX: number, clientY: number): Vec2 {
     const svg = svgRef.current;
@@ -178,13 +270,47 @@ export function Editor2D() {
     return getPinWorld2D(inst, pin);
   }, [pendingWireStart, circuit.instances, library]);
 
+  const isLight = theme === 'light';
+  const canvasBg = isLight ? '#f8fafc' : '#0a0f1c';
+  const gridMinor = isLight ? '#e2e8f0' : '#162033';
+  const gridMajor = isLight ? '#cbd5e1' : '#23324a';
+  const axisColor = isLight ? '#94a3b8' : '#334155';
+  const labelColor = isLight ? '#0f172a' : '#e2e8f0';
+  const labelSelectedColor = isLight ? '#0284c7' : '#38bdf8';
+  const pinStroke = isLight ? '#ffffff' : '#090d16';
+
   return (
     <div className="editor-pane">
       <div className="pane-header">
-        <span className="pane-title">2D Schematic View</span>
-        <span className="pane-hint">
-          Drag parts to move · Click any two pins to wire · Scroll to zoom
-        </span>
+        <div className="pane-header-left">
+          <span className="pane-badge badge-2d">2D</span>
+          <span className="pane-title">Schematic</span>
+        </div>
+        <div className="pane-controls">
+          <button
+            className="pane-tool-btn"
+            onClick={() => zoomBy(0.85)}
+            title="Zoom in"
+            aria-label="Zoom in 2D"
+          >
+            +
+          </button>
+          <button
+            className="pane-tool-btn"
+            onClick={() => zoomBy(1.18)}
+            title="Zoom out"
+            aria-label="Zoom out 2D"
+          >
+            −
+          </button>
+          <button
+            className="pane-tool-btn"
+            onClick={fitViewToCircuit}
+            title="Fit circuit to 2D view"
+          >
+            Fit
+          </button>
+        </div>
       </div>
       <svg
         ref={svgRef}
@@ -197,36 +323,30 @@ export function Editor2D() {
       >
         <defs>
           <pattern id="grid-minor" width="5" height="5" patternUnits="userSpaceOnUse">
-            <path d="M 5 0 L 0 0 0 5" fill="none" stroke="#1e293b" strokeWidth="0.25" />
+            <path d="M 5 0 L 0 0 0 5" fill="none" stroke={gridMinor} strokeWidth="0.24" />
           </pattern>
           <pattern id="grid-major" width="25" height="25" patternUnits="userSpaceOnUse">
             <rect width="25" height="25" fill="url(#grid-minor)" />
-            <path d="M 25 0 L 0 0 0 25" fill="none" stroke="#334155" strokeWidth="0.45" />
+            <path d="M 25 0 L 0 0 0 25" fill="none" stroke={gridMajor} strokeWidth="0.42" />
           </pattern>
         </defs>
 
-        {/* Infinite-style grid background */}
+        {/* Grid background */}
+        <rect x="-2000" y="-2000" width="4000" height="4000" fill={canvasBg} />
         <rect x="-2000" y="-2000" width="4000" height="4000" fill="url(#grid-major)" />
 
-        {/* Origin axes */}
-        <line x1="-1000" y1="0" x2="1000" y2="0" stroke="#334155" strokeWidth="0.4" strokeDasharray="2 2" />
-        <line x1="0" y1="-1000" x2="0" y2="1000" stroke="#334155" strokeWidth="0.4" strokeDasharray="2 2" />
+        {/* Subtle origin axes */}
+        <line x1="-1000" y1="0" x2="1000" y2="0" stroke={axisColor} strokeWidth="0.32" strokeDasharray="2 3" opacity="0.55" />
+        <line x1="0" y1="-1000" x2="0" y2="1000" stroke={axisColor} strokeWidth="0.32" strokeDasharray="2 3" opacity="0.55" />
 
-        {/* Wires */}
+        {/* Routed Orthogonal Wires (drawn cleanly around components with crossing halos) */}
         {circuit.wires.map((wire) => {
-          const fromInst = circuit.instances.find((i) => i.id === wire.from.instanceId);
-          const toInst = circuit.instances.find((i) => i.id === wire.to.instanceId);
-          if (!fromInst || !toInst) return null;
-          const fromPin = findPin(library[fromInst.componentId], wire.from.pinId);
-          const toPin = findPin(library[toInst.componentId], wire.to.pinId);
-          if (!fromPin || !toPin) return null;
+          const routed = routedWires[wire.id];
+          if (!routed) return null;
 
-          const p1 = getPinWorld2D(fromInst, fromPin);
-          const p2 = getPinWorld2D(toInst, toPin);
-          const midX = (p1.x + p2.x) / 2;
-          const d = `M ${p1.x} ${p1.y} L ${midX} ${p1.y} L ${midX} ${p2.y} L ${p2.x} ${p2.y}`;
+          const d = routed.svgPath;
           const isSelected = selectedWireId === wire.id;
-          const wireSim = simulationRunning ? simulationResult?.wires[wire.id] : undefined;
+          const wireSim = simulationActive ? simulationResult?.wires[wire.id] : undefined;
 
           return (
             <g
@@ -238,34 +358,50 @@ export function Editor2D() {
               }}
             >
               {/* Invisible wide hit target */}
-              <path d={d} fill="none" stroke="transparent" strokeWidth="5" />
+              <path d={d} fill="none" stroke="transparent" strokeWidth="5.5" />
+
+              {/* Contrasting canvas halo so crossing/adjacent wires stay visually distinct */}
+              <path
+                d={d}
+                fill="none"
+                stroke={canvasBg}
+                strokeWidth={isSelected ? '3.4' : '2.7'}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+
+              {/* Live energized glow during simulation */}
               {wireSim?.energized && (
                 <path
                   d={d}
                   fill="none"
                   stroke="#fbbf24"
-                  strokeWidth="2.6"
+                  strokeWidth="2.9"
                   strokeLinecap="round"
                   strokeLinejoin="round"
-                  opacity={0.32}
+                  opacity={isLight ? 0.45 : 0.34}
                 />
               )}
+
+              {/* Selection highlight */}
               {isSelected && (
                 <path
                   d={d}
                   fill="none"
-                  stroke="#f8fafc"
-                  strokeWidth="2.8"
+                  stroke={isLight ? '#0284c7' : '#f8fafc'}
+                  strokeWidth="2.9"
                   strokeLinecap="round"
                   strokeLinejoin="round"
-                  opacity={0.7}
+                  opacity={0.85}
                 />
               )}
+
+              {/* Primary wire conductor */}
               <path
                 d={d}
                 fill="none"
                 stroke={wire.color}
-                strokeWidth={isSelected ? '1.6' : '1.15'}
+                strokeWidth={isSelected ? '1.65' : '1.25'}
                 strokeLinecap="round"
                 strokeLinejoin="round"
               />
@@ -279,7 +415,7 @@ export function Editor2D() {
             d={`M ${pendingStartWorld.x} ${pendingStartWorld.y} L ${(pendingStartWorld.x + mouseWorld.x) / 2} ${pendingStartWorld.y} L ${(pendingStartWorld.x + mouseWorld.x) / 2} ${mouseWorld.y} L ${mouseWorld.x} ${mouseWorld.y}`}
             fill="none"
             stroke={wireColor}
-            strokeWidth="1.2"
+            strokeWidth="1.25"
             strokeDasharray="2.5 1.5"
             pointerEvents="none"
           />
@@ -293,7 +429,9 @@ export function Editor2D() {
           const w = def.dimensions.width;
           const h = def.dimensions.depth;
           const uri = symbolUris[def.id];
-          const sim = simulationRunning ? simulationResult?.components[inst.id] : undefined;
+          const sim = simulationActive ? simulationResult?.components[inst.id] : undefined;
+          const isArduino =
+            def.model3D.builtinType === 'arduino-uno' || def.id === 'builtin-arduino-uno';
           const isSwitch =
             def.model3D.builtinType === 'switch' || def.id === 'builtin-switch';
           const switchClosed = inst.properties?.closed ?? false;
@@ -338,7 +476,7 @@ export function Editor2D() {
                   height={h + 4}
                   rx="2.5"
                   fill="none"
-                  stroke="#38bdf8"
+                  stroke={labelSelectedColor}
                   strokeWidth="1.2"
                   strokeDasharray="3 1.5"
                 />
@@ -387,16 +525,16 @@ export function Editor2D() {
                   <circle
                     cx="0"
                     cy="0"
-                    r={6.5 + (sim.ledBrightness ?? 0.5) * 4.5}
+                    r={5.5 + (sim.ledBrightness ?? 0.5) * 7.5}
                     fill="#ef4444"
-                    fillOpacity={0.22 + (sim.ledBrightness ?? 0.5) * 0.35}
+                    fillOpacity={0.1 + (sim.ledBrightness ?? 0.5) * 0.58}
                   />
                   <circle
                     cx="0"
                     cy="0"
-                    r="4.2"
+                    r={3.2 + (sim.ledBrightness ?? 0.5) * 2.0}
                     fill="#fca5a5"
-                    fillOpacity={0.55 + (sim.ledBrightness ?? 0.5) * 0.4}
+                    fillOpacity={0.2 + (sim.ledBrightness ?? 0.5) * 0.8}
                   />
                 </g>
               )}
@@ -422,11 +560,11 @@ export function Editor2D() {
               {/* Instance label */}
               <text
                 x={0}
-                y={-h / 2 - 3.2}
+                y={-h / 2 - 2.6}
                 textAnchor="middle"
-                fontSize="4.2"
-                fontWeight="600"
-                fill={isSelected ? '#38bdf8' : '#cbd5e1'}
+                fontSize="4"
+                fontWeight="700"
+                fill={isSelected ? labelSelectedColor : labelColor}
                 pointerEvents="none"
               >
                 {inst.label}
@@ -434,19 +572,23 @@ export function Editor2D() {
 
               {/* Simulation readout badge under component */}
               {sim && (
-                <g transform={`translate(0, ${h / 2 + 5.2})`} pointerEvents="none">
+                <g transform={`translate(0, ${h / 2 + 5.0})`} pointerEvents="none">
                   <rect
-                    x={-Math.max(14, sim.statusText.length * 1.4)}
-                    y={-3.6}
-                    width={Math.max(28, sim.statusText.length * 2.8)}
-                    height={5.2}
-                    rx="1.4"
+                    x={-Math.max(13, sim.statusText.length * 1.35)}
+                    y={-3.4}
+                    width={Math.max(26, sim.statusText.length * 2.7)}
+                    height={5}
+                    rx="1.3"
                     fill={
                       sim.limitExceeded
                         ? '#7f1d1d'
                         : !sim.simulated
-                          ? '#334155'
-                          : '#0f172a'
+                          ? isLight
+                            ? '#e2e8f0'
+                            : '#334155'
+                          : isLight
+                            ? '#ffffff'
+                            : '#0f172a'
                     }
                     stroke={
                       sim.limitExceeded
@@ -455,27 +597,38 @@ export function Editor2D() {
                           ? '#94a3b8'
                           : '#38bdf8'
                     }
-                    strokeWidth="0.35"
+                    strokeWidth="0.38"
                   />
                   <text
                     x={0}
                     y={0}
                     textAnchor="middle"
-                    fontSize="2.9"
+                    fontSize="2.75"
                     fontFamily="monospace"
-                    fill={sim.limitExceeded ? '#fecaca' : '#e2e8f0'}
+                    fill={
+                      sim.limitExceeded
+                        ? '#fecaca'
+                        : isLight
+                          ? '#0f172a'
+                          : '#e2e8f0'
+                    }
                   >
                     {sim.statusText}
                   </text>
                 </g>
               )}
 
-              {/* Interactive Pins */}
+              {/* Interactive Pins + key silkscreen labels on Arduino */}
               {def.pins.map((pin) => {
                 const isPendingStart =
                   pendingWireStart?.instanceId === inst.id &&
                   pendingWireStart?.pinId === pin.id;
                 const worldPin = getPinWorld2D(inst, pin);
+                const wireCount = pinWireCounts.get(`${inst.id}:${pin.id}`) ?? 0;
+                const showArduinoPinLabel =
+                  isArduino && (KEY_ARDUINO_PIN_IDS.has(pin.id) || wireCount > 0);
+                const isTopHeader = pin.position2D.y < 0;
+
                 return (
                   <g
                     key={pin.id}
@@ -495,12 +648,35 @@ export function Editor2D() {
                     onPointerLeave={() => setHoveredPin(null)}
                   >
                     <circle r="3.4" fill="transparent" />
+                    {/* Multi-wire junction halo */}
+                    {wireCount >= 2 && (
+                      <circle
+                        r="2.1"
+                        fill={PIN_COLORS[pin.type] ?? '#f59e0b'}
+                        fillOpacity="0.32"
+                        pointerEvents="none"
+                      />
+                    )}
                     <circle
-                      r={isPendingStart ? '2.1' : '1.45'}
-                      fill={PIN_COLORS[pin.type] ?? '#facc15'}
-                      stroke={isPendingStart ? '#ffffff' : '#0f172a'}
+                      r={isPendingStart ? '2.05' : wireCount > 0 ? '1.55' : '1.3'}
+                      fill={PIN_COLORS[pin.type] ?? '#f59e0b'}
+                      stroke={isPendingStart ? '#ffffff' : pinStroke}
                       strokeWidth={isPendingStart ? '0.8' : '0.45'}
                     />
+                    {showArduinoPinLabel && (
+                      <text
+                        x={0}
+                        y={isTopHeader ? (pin.id === 'd8' ? 6.8 : 4.2) : -2.6}
+                        textAnchor="middle"
+                        fontSize="2.2"
+                        fontWeight="700"
+                        fontFamily="monospace"
+                        fill="#e0f2fe"
+                        pointerEvents="none"
+                      >
+                        {pin.name}
+                      </text>
+                    )}
                   </g>
                 );
               })}
@@ -517,7 +693,7 @@ export function Editor2D() {
               width={hoveredPin.label.length * 2.9}
               height={6}
               rx="1.2"
-              fill="#0f172a"
+              fill={isLight ? '#0f172a' : '#0f172a'}
               stroke="#38bdf8"
               strokeWidth="0.35"
             />
