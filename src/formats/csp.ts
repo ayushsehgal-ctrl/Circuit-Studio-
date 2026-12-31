@@ -136,11 +136,15 @@ export async function exportProjectToCsp(
   ProjectManifestSchema.parse(manifest);
   CircuitDataSchema.parse(input.circuit);
 
-  // Also bundle each Arduino instance's firmware .hex as a readable file under firmware/
+  // Also bundle each Arduino instance's firmware .hex and sketch .ino as readable files
   for (const inst of input.circuit.instances) {
     if (inst.properties?.firmwareHex) {
       const hexPath = `firmware/${sanitizeFileSegment(inst.id)}.hex`;
       zip.file(hexPath, inst.properties.firmwareHex);
+    }
+    if (inst.properties?.sketchCode !== undefined) {
+      const inoPath = `sketches/${sanitizeFileSegment(inst.id)}.ino`;
+      zip.file(inoPath, inst.properties.sketchCode);
     }
   }
 
@@ -319,6 +323,17 @@ export async function importProjectFromCsp(
           ...inst.properties,
           firmwareHex: decodeUtf8(hexBytes),
           firmwareFileName: inst.properties?.firmwareFileName ?? `${inst.label}.hex`,
+        };
+      }
+    }
+    if (inst.properties?.sketchCode === undefined) {
+      const inoPath = `sketches/${sanitizeFileSegment(inst.id)}.ino`;
+      const inoBytes = entries.get(inoPath);
+      if (inoBytes) {
+        inst.properties = {
+          ...inst.properties,
+          sketchCode: decodeUtf8(inoBytes),
+          sketchFileName: inst.properties?.sketchFileName ?? `${inst.label}.ino`,
         };
       }
     }

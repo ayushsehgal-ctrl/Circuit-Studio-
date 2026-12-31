@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef } from 'react';
 import { exportComponentToCsc } from '../formats/csc';
 import { BLINK_SAMPLE_HEX, STAGE3_DEMO_HEX } from '../simulation/avrSampleHex';
 import { useCircuitStore } from '../store/useCircuitStore';
 import type { ComponentDefinition } from '../types/circuit';
 import { downloadUint8Array } from '../utils/download';
-import { formatWireEndpoints } from '../utils/wiringRules';
+import { formatWireEndpoints, getWireDisplayLabel } from '../utils/wiringRules';
 import { ChevronLeftIcon, ChevronRightIcon } from './Icons';
 
 export function LibrarySidebar({
@@ -69,23 +69,23 @@ export function LibrarySidebar({
   return (
     <aside className="sidebar left-sidebar">
       <div className="sidebar-header">
-        <span>Component Library ({items.length})</span>
+        <span>Library ({items.length})</span>
         <button
           className="sidebar-collapse-btn"
           onClick={toggleLibrary}
-          title="Collapse Component Library"
-          aria-label="Collapse Component Library"
+          title="Collapse Library"
+          aria-label="Collapse Library"
         >
-          <ChevronLeftIcon size={14} />
+          <ChevronLeftIcon size={13} />
         </button>
       </div>
 
       <div className="sidebar-actions">
-        <button className="btn small accent full-width" onClick={onOpenImportModel}>
-          + Import 3D Model (.glb/.obj/.stl)
+        <button className="btn small secondary full-width" onClick={onOpenImportModel}>
+          + 3D Model (.glb/.obj/.stl)
         </button>
         <button className="btn small secondary full-width" onClick={onOpenImportCsc}>
-          + Import .csc Component
+          + Component (.csc)
         </button>
       </div>
 
@@ -152,11 +152,7 @@ export function LibrarySidebar({
   );
 }
 
-export function InspectorSidebar({
-  onSendSerial,
-}: {
-  onSendSerial?: (instanceId: string, text: string) => void;
-}) {
+export function InspectorSidebar() {
   const circuit = useCircuitStore((s) => s.circuit);
   const library = useCircuitStore((s) => s.library);
   const inspectorOpen = useCircuitStore((s) => s.inspectorOpen);
@@ -167,7 +163,6 @@ export function InspectorSidebar({
   const simulationPaused = useCircuitStore((s) => s.simulationPaused);
   const simulationActive = simulationRunning || simulationPaused;
   const simulationResult = useCircuitStore((s) => s.simulationResult);
-  const serialLog = useCircuitStore((s) => s.serialLog);
 
   const moveInstance = useCircuitStore((s) => s.moveInstance);
   const rotateInstance = useCircuitStore((s) => s.rotateInstance);
@@ -177,20 +172,13 @@ export function InspectorSidebar({
   const toggleSwitch = useCircuitStore((s) => s.toggleSwitch);
   const loadArduinoFirmware = useCircuitStore((s) => s.loadArduinoFirmware);
   const clearArduinoFirmware = useCircuitStore((s) => s.clearArduinoFirmware);
-  const clearSerialLog = useCircuitStore((s) => s.clearSerialLog);
+  const openArduinoIde = useCircuitStore((s) => s.openArduinoIde);
   const setStatus = useCircuitStore((s) => s.setStatus);
   const deleteInstance = useCircuitStore((s) => s.deleteInstance);
   const deleteWire = useCircuitStore((s) => s.deleteWire);
+  const swapPartWireDirection = useCircuitStore((s) => s.swapPartWireDirection);
 
   const hexInputRef = useRef<HTMLInputElement | null>(null);
-  const serialPreRef = useRef<HTMLPreElement | null>(null);
-  const [serialInput, setSerialInput] = useState('');
-
-  useEffect(() => {
-    if (serialPreRef.current) {
-      serialPreRef.current.scrollTop = serialPreRef.current.scrollHeight;
-    }
-  }, [serialLog]);
 
   const selectedInstance = circuit.instances.find((i) => i.id === selectedInstanceId);
   const selectedDef = selectedInstance ? library[selectedInstance.componentId] : undefined;
@@ -216,13 +204,6 @@ export function InspectorSidebar({
   const isArduino =
     selectedDef?.model3D.builtinType === 'arduino-uno' ||
     selectedDef?.id === 'builtin-arduino-uno';
-
-  const arduinoInstances = circuit.instances.filter((inst) => {
-    const d = library[inst.componentId];
-    return d?.model3D.builtinType === 'arduino-uno' || d?.id === 'builtin-arduino-uno';
-  });
-  const activeSerialTargetId =
-    (isArduino && selectedInstance ? selectedInstance.id : arduinoInstances[0]?.id) ?? null;
 
   async function handleOpenHexClick() {
     if (!selectedInstance) return;
@@ -257,23 +238,17 @@ export function InspectorSidebar({
     }
   }
 
-  function handleSendSerial() {
-    if (!activeSerialTargetId || !serialInput.trim() || !onSendSerial) return;
-    onSendSerial(activeSerialTargetId, serialInput + '\n');
-    setSerialInput('');
-  }
-
   if (!inspectorOpen) {
     return (
       <aside className="sidebar-rail right-rail">
         <button
           className="rail-toggle-btn"
           onClick={toggleInspector}
-          title="Expand Inspector"
-          aria-label="Expand Inspector"
+          title="Expand Properties"
+          aria-label="Expand Properties"
         >
-          <ChevronLeftIcon size={15} />
-          <span className="rail-label">Inspector</span>
+          <ChevronLeftIcon size={14} />
+          <span className="rail-label">Properties</span>
         </button>
       </aside>
     );
@@ -282,14 +257,14 @@ export function InspectorSidebar({
   return (
     <aside className="sidebar right-sidebar">
       <div className="sidebar-header">
-        <span>Inspector</span>
+        <span>Properties</span>
         <button
           className="sidebar-collapse-btn"
           onClick={toggleInspector}
-          title="Collapse Inspector"
-          aria-label="Collapse Inspector"
+          title="Collapse Properties"
+          aria-label="Collapse Properties"
         >
-          <ChevronRightIcon size={14} />
+          <ChevronRightIcon size={13} />
         </button>
       </div>
 
@@ -372,6 +347,21 @@ export function InspectorSidebar({
                 </div>
               </div>
 
+              {selectedDef.pins.length === 2 &&
+                circuit.wires.some(
+                  (w) =>
+                    w.from.instanceId === selectedInstance.id ||
+                    w.to.instanceId === selectedInstance.id
+                ) && (
+                  <button
+                    className="btn small secondary full-width"
+                    onClick={() => swapPartWireDirection(selectedInstance.id)}
+                    title="Swap the wires connected to this two-pin part's pins"
+                  >
+                    Swap Wire Direction ⇄
+                  </button>
+                )}
+
               <button
                 className="btn small danger full-width"
                 onClick={() => deleteInstance(selectedInstance.id)}
@@ -434,10 +424,23 @@ export function InspectorSidebar({
 
             {isArduino && (
               <div className="inspector-section">
-                <h4>Arduino Firmware (.hex)</h4>
+                <h4>Arduino IDE & Firmware</h4>
+                <button
+                  className="btn small primary full-width"
+                  onClick={() => openArduinoIde(selectedInstance.id)}
+                  title="Open the built-in Arduino IDE workspace for this board"
+                >
+                  Open Arduino IDE
+                </button>
                 <div className="meta-kv">
                   <div>
-                    Loaded:{' '}
+                    Sketch:{' '}
+                    <strong>
+                      {selectedInstance.properties?.sketchFileName ?? 'Blink.ino'}
+                    </strong>
+                  </div>
+                  <div>
+                    Firmware:{' '}
                     <strong>
                       {selectedInstance.properties?.firmwareFileName ?? 'None'}
                     </strong>
@@ -563,7 +566,13 @@ export function InspectorSidebar({
           </>
         ) : selectedWire ? (
           <div className="inspector-section">
-            <h3>Selected Wire</h3>
+            <h3>
+              Wire{' '}
+              {getWireDisplayLabel(
+                selectedWire,
+                Math.max(0, circuit.wires.findIndex((w) => w.id === selectedWire.id))
+              )}
+            </h3>
             <div className="meta-kv">
               <div className="wire-endpoints-label">
                 <strong>{formatWireEndpoints(selectedWire, circuit, library)}</strong>
@@ -597,7 +606,7 @@ export function InspectorSidebar({
         {simulationActive && simulationResult && (
           <div className="inspector-section">
             <h4>
-              Simulation Diagnostics ({simulationResult.warnings.length})
+              Diagnostics ({simulationResult.warnings.length})
             </h4>
             {simulationResult.warnings.length === 0 ? (
               <div className="sim-ok">All simulated components within limits.</div>
@@ -610,45 +619,6 @@ export function InspectorSidebar({
                 ))}
               </div>
             )}
-          </div>
-        )}
-
-        {arduinoInstances.length > 0 && (
-          <div className="inspector-section">
-            <div className="serial-header">
-              <h4>Serial Monitor (9600)</h4>
-              <button
-                className="btn tiny secondary"
-                onClick={clearSerialLog}
-                disabled={!serialLog}
-              >
-                Clear
-              </button>
-            </div>
-            <pre ref={serialPreRef} className="serial-output">
-              {serialLog ||
-                (simulationRunning
-                  ? 'Waiting for Serial output...'
-                  : 'Press ▶ Run to start Arduino Serial output.')}
-            </pre>
-            <div className="serial-input-row">
-              <input
-                value={serialInput}
-                onChange={(e) => setSerialInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') handleSendSerial();
-                }}
-                placeholder="Send to Serial RX..."
-                disabled={!simulationRunning || !activeSerialTargetId}
-              />
-              <button
-                className="btn tiny primary"
-                onClick={handleSendSerial}
-                disabled={!simulationRunning || !activeSerialTargetId || !serialInput.trim()}
-              >
-                Send
-              </button>
-            </div>
           </div>
         )}
       </div>

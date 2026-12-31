@@ -1,9 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
+import { ArduinoIdeWorkspace } from './components/ArduinoIdeWorkspace';
 import { Editor2D } from './components/Editor2D';
 import { Editor3D } from './components/Editor3D';
 import { ImportCscModal } from './components/ImportCscModal';
 import { ImportModelModal } from './components/ImportModelModal';
+import { ChevronUpIcon, TerminalIcon } from './components/Icons';
+import { SerialDock } from './components/SerialDock';
 import { InspectorSidebar, LibrarySidebar } from './components/Sidebars';
 import { Toolbar } from './components/Toolbar';
 import { useAvrSimulation } from './simulation/useAvrSimulation';
@@ -37,6 +40,10 @@ export function App() {
   const isDirty = editRevision !== savedRevision;
   const simulationRunning = useCircuitStore((s) => s.simulationRunning);
   const simulationPaused = useCircuitStore((s) => s.simulationPaused);
+  const serialOpen = useCircuitStore((s) => s.serialOpen);
+  const toggleSerial = useCircuitStore((s) => s.toggleSerial);
+  const serialLog = useCircuitStore((s) => s.serialLog);
+  const arduinoIdeInstanceId = useCircuitStore((s) => s.arduinoIdeInstanceId);
   const circuit = useCircuitStore((s) => s.circuit);
   const library = useCircuitStore((s) => s.library);
   const hydrateFromStorage = useCircuitStore((s) => s.hydrateFromStorage);
@@ -139,7 +146,9 @@ export function App() {
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT')
+          target.tagName === 'SELECT' ||
+          target.isContentEditable ||
+          Boolean(target.closest('.monaco-editor')))
       ) {
         return;
       }
@@ -174,6 +183,10 @@ export function App() {
         }
       }
 
+      if (arduinoIdeInstanceId) {
+        return;
+      }
+
       if (e.key === 'Escape') {
         cancelPendingWire();
       } else if (
@@ -198,6 +211,7 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    arduinoIdeInstanceId,
     cancelPendingWire,
     deleteSelection,
     redo,
@@ -262,60 +276,97 @@ export function App() {
         </div>
       )}
 
-      {status && (
-        <div className={`status-bar ${status.type}`}>
-          <span>{status.text}</span>
-          <button
-            className="icon-btn"
-            onClick={() => setStatus(null)}
-            aria-label="Dismiss status"
-          >
-            ✕
-          </button>
-        </div>
-      )}
-
       <div className="workspace">
         <LibrarySidebar
           onOpenImportCsc={() => setShowImportCsc(true)}
           onOpenImportModel={() => setShowImportModel(true)}
         />
 
-        <main ref={editorsRef} className={`editors-container mode-${viewMode}`}>
-          {viewMode === 'split' ? (
-            <>
-              <div
-                className="split-pane"
-                style={{ flex: `0 0 calc(${(splitRatio * 100).toFixed(2)}% - 3px)` }}
-              >
-                <Editor2D />
-              </div>
-              <div
-                className={`split-divider ${isResizingSplit ? 'dragging' : ''}`}
-                role="separator"
-                aria-orientation="vertical"
-                aria-label="Resize 2D and 3D panes"
-                title="Drag to resize · Double-click to reset 50/50"
-                onPointerDown={onDividerPointerDown}
-                onPointerMove={onDividerPointerMove}
-                onPointerUp={onDividerPointerUp}
-                onDoubleClick={() => setSplitRatio(0.5)}
-              >
-                <span className="split-divider-grip" />
-              </div>
-              <div className="split-pane" style={{ flex: '1 1 0' }}>
-                <Editor3D />
-              </div>
-            </>
-          ) : viewMode === '2d' ? (
-            <Editor2D />
+        <div className="center-column">
+          {arduinoIdeInstanceId ? (
+            <ArduinoIdeWorkspace
+              instanceId={arduinoIdeInstanceId}
+              onSendSimSerial={sendSerialText}
+            />
           ) : (
-            <Editor3D />
-          )}
-        </main>
+            <>
+              <main ref={editorsRef} className={`editors-container mode-${viewMode}`}>
+                {viewMode === 'split' ? (
+                  <>
+                    <div
+                      className="split-pane"
+                      style={{ flex: `0 0 calc(${(splitRatio * 100).toFixed(2)}% - 2px)` }}
+                    >
+                      <Editor2D />
+                    </div>
+                    <div
+                      className={`split-divider ${isResizingSplit ? 'dragging' : ''}`}
+                      role="separator"
+                      aria-orientation="vertical"
+                      aria-label="Resize 2D and 3D panes"
+                      title="Drag to resize · Double-click to reset 50/50"
+                      onPointerDown={onDividerPointerDown}
+                      onPointerMove={onDividerPointerMove}
+                      onPointerUp={onDividerPointerUp}
+                      onDoubleClick={() => setSplitRatio(0.5)}
+                    />
+                    <div className="split-pane" style={{ flex: '1 1 0' }}>
+                      <Editor3D />
+                    </div>
+                  </>
+                ) : viewMode === '2d' ? (
+                  <Editor2D />
+                ) : (
+                  <Editor3D />
+                )}
+              </main>
 
-        <InspectorSidebar onSendSerial={sendSerialText} />
+              <SerialDock onSendSerial={sendSerialText} />
+            </>
+          )}
+        </div>
+
+        <InspectorSidebar />
       </div>
+
+      {/* Bottom CAD Status Bar */}
+      <footer className={`status-bar ${status?.type ?? 'idle'}`}>
+        <div className="status-bar-left">
+          <span className="status-message">
+            {status ? status.text : 'Ready'}
+          </span>
+          {status && (
+            <button
+              className="status-dismiss"
+              onClick={() => setStatus(null)}
+              aria-label="Dismiss status"
+              title="Dismiss message"
+            >
+              ×
+            </button>
+          )}
+        </div>
+        <div className="status-bar-right">
+          <span className="status-meta">
+            {circuit.instances.length} parts · {circuit.wires.length} wires
+          </span>
+          <span className="status-sep">|</span>
+          <span className="status-meta">
+            {simulationRunning ? 'Simulating' : simulationPaused ? 'Paused' : 'Idle'}
+          </span>
+          <span className="status-sep">|</span>
+          <button
+            className={`status-dock-btn ${serialOpen ? 'active' : ''}`}
+            onClick={toggleSerial}
+            title="Toggle Serial Monitor dock"
+          >
+            <TerminalIcon size={11} />
+            <span>Serial</span>
+            {serialLog && !serialOpen && <span className="status-dot" />}
+            <ChevronUpIcon size={11} />
+          </button>
+        </div>
+      </footer>
 
       {showImportCsc && (
         <ImportCscModal onClose={() => setShowImportCsc(false)} />

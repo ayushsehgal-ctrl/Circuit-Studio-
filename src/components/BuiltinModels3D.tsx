@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import type { ComponentSimResult } from '../simulation/dcSolver';
@@ -98,208 +98,343 @@ function DcMotorMesh3D({ motorRpm }: { motorRpm: number }) {
 }
 
 const ARDUINO_MOUNT_HOLES: Array<[number, number]> = [
-  [-20, -23.5],
-  [30.5, -18.5],
-  [-19, 23.5],
-  [30.5, 18.5],
+  [-20.3, -24.1],
+  [31.8, -11.4],
+  [-19.0, 24.1],
+  [31.8, 16.5],
 ];
 
-const DIP_PIN_OFFSETS = [-11, -9, -7, -5, -3, -1, 1, 3, 5, 7, 9, 11];
+const DIP_PIN_OFFSETS = Array.from({ length: 14 }, (_, i) => -16.51 + i * 2.54);
+
+const UNO_TOP_J3_XS = Array.from({ length: 10 }, (_, i) => -15.16 + i * 2.54);
+const UNO_TOP_J1_XS = Array.from({ length: 8 }, (_, i) => 11.76 + i * 2.54);
+const UNO_BOT_PWR_XS = Array.from({ length: 7 }, (_, i) => -1.28 + i * 2.54);
+const UNO_BOT_ANALOG_XS = Array.from({ length: 6 }, (_, i) => 19.04 + i * 2.54);
+
+function createArduinoPcbGeometry(): THREE.ExtrudeGeometry {
+  // Real Arduino Uno R3 outline (68.6 × 53.3 mm) in XY, then rotated flat into XZ
+  const shape = new THREE.Shape();
+  shape.moveTo(-34.3, -26.65);
+  shape.lineTo(29.1, -26.65);
+  shape.lineTo(31.7, -24.05);
+  shape.lineTo(31.7, -13.95);
+  shape.lineTo(34.3, -11.35);
+  shape.lineTo(34.3, 24.05);
+  shape.lineTo(31.7, 26.65);
+  shape.lineTo(-34.3, 26.65);
+  shape.closePath();
+
+  const geom = new THREE.ExtrudeGeometry(shape, {
+    depth: 1.6,
+    bevelEnabled: true,
+    bevelThickness: 0.15,
+    bevelSize: 0.15,
+    bevelSegments: 2,
+  });
+  geom.rotateX(-Math.PI / 2);
+  return geom;
+}
+
+function createLedFlangeGeometry(): THREE.ExtrudeGeometry {
+  // 5mm LED base flange (radius 2.9mm) with flat cathode side at x = +2.5mm
+  const r = 2.9;
+  const flatX = 2.5;
+  const angle = Math.acos(flatX / r);
+  const shape = new THREE.Shape();
+  shape.absarc(0, 0, r, angle, Math.PI * 2 - angle, false);
+  shape.closePath();
+
+  const geom = new THREE.ExtrudeGeometry(shape, {
+    depth: 1.1,
+    bevelEnabled: false,
+    curveSegments: 28,
+  });
+  geom.rotateX(-Math.PI / 2);
+  return geom;
+}
+
+function FemaleHeaderStrip({
+  pinXs,
+  z,
+}: {
+  pinXs: number[];
+  z: number;
+}) {
+  const minX = pinXs[0];
+  const maxX = pinXs[pinXs.length - 1];
+  const centerX = (minX + maxX) / 2;
+  const width = maxX - minX + 2.54;
+  return (
+    <group position={[centerX, 5.95, z]}>
+      {/* Black thermoplastic 2.54mm female header body */}
+      <mesh castShadow receiveShadow>
+        <boxGeometry args={[width, 8.5, 2.54]} />
+        <meshStandardMaterial color="#181a1f" roughness={0.62} metalness={0.08} />
+      </mesh>
+      {/* Individual recessed pin sockets */}
+      {pinXs.map((px) => (
+        <mesh key={px} position={[px - centerX, 4.27, 0]}>
+          <boxGeometry args={[1.05, 0.08, 1.05]} />
+          <meshStandardMaterial color="#050608" roughness={0.95} />
+        </mesh>
+      ))}
+    </group>
+  );
+}
 
 function ArduinoUnoMesh3D({ simResult }: { simResult?: ComponentSimResult }) {
   const isPowered = Boolean(simResult);
+  const pcbGeometry = useMemo(() => createArduinoPcbGeometry(), []);
+
+  useEffect(() => {
+    return () => {
+      pcbGeometry.dispose();
+    };
+  }, [pcbGeometry]);
+
   return (
     <group>
-      {/* Teal FR4 PCB */}
-      <mesh position={[0, 1.2, 0]} castShadow receiveShadow>
-        <boxGeometry args={[68, 2.4, 53]} />
-        <meshStandardMaterial color="#0b7285" roughness={0.46} metalness={0.14} />
-      </mesh>
-      {/* Subtle white silkscreen border */}
-      <mesh position={[0, 2.43, -25.4]}>
-        <boxGeometry args={[64, 0.08, 0.5]} />
-        <meshStandardMaterial color="#e0f2fe" roughness={0.7} />
-      </mesh>
-      <mesh position={[0, 2.43, 25.4]}>
-        <boxGeometry args={[64, 0.08, 0.5]} />
-        <meshStandardMaterial color="#e0f2fe" roughness={0.7} />
+      {/* Real notched Arduino Uno R3 FR4 PCB (1.6mm thick, 68.6 × 53.3mm) */}
+      <mesh geometry={pcbGeometry} position={[0, 0.15, 0]} castShadow receiveShadow>
+        <meshStandardMaterial color="#0d606e" roughness={0.48} metalness={0.12} />
       </mesh>
 
-      {/* Gold-ringed corner mounting holes */}
+      {/* Gold-ringed M3 mounting holes */}
       {ARDUINO_MOUNT_HOLES.map(([hx, hz], idx) => (
-        <group key={idx} position={[hx, 2.45, hz]}>
+        <group key={idx} position={[hx, 1.92, hz]}>
           <mesh rotation={[-Math.PI / 2, 0, 0]}>
-            <ringGeometry args={[1.15, 2.0, 18]} />
-            <meshStandardMaterial color="#eab308" metalness={0.85} roughness={0.25} />
+            <ringGeometry args={[1.6, 2.45, 20]} />
+            <meshStandardMaterial color="#c9a84c" metalness={0.85} roughness={0.26} />
           </mesh>
           <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.02, 0]}>
-            <circleGeometry args={[1.15, 16]} />
-            <meshStandardMaterial color="#090d16" roughness={0.9} />
+            <circleGeometry args={[1.6, 18]} />
+            <meshStandardMaterial color="#0b0d10" roughness={0.95} />
           </mesh>
         </group>
       ))}
 
-      {/* Metallic USB-B port with recessed dark interior */}
-      <group position={[-28.5, 7.6, -11.5]}>
+      {/* Metallic USB-B receptacle (15.8 × 12.0 × 10.8mm) */}
+      <group position={[-28.0, 7.2, -11.5]}>
         <mesh castShadow receiveShadow>
-          <boxGeometry args={[15.5, 10.4, 12]} />
-          <meshStandardMaterial color="#cbd5e1" roughness={0.24} metalness={0.88} />
+          <boxGeometry args={[15.8, 10.8, 12.0]} />
+          <meshStandardMaterial color="#c4ccd4" roughness={0.26} metalness={0.86} />
         </mesh>
-        <mesh position={[-7.6, 0.3, 0]}>
-          <boxGeometry args={[0.5, 7.2, 8.2]} />
-          <meshStandardMaterial color="#0f172a" roughness={0.85} />
+        <mesh position={[-7.85, 0.2, 0]}>
+          <boxGeometry args={[0.3, 7.4, 8.2]} />
+          <meshStandardMaterial color="#12151a" roughness={0.88} />
         </mesh>
-        <mesh position={[-7.3, 0.3, 0]}>
+        <mesh position={[-7.55, 0.2, 0]}>
           <boxGeometry args={[0.6, 2.8, 4.4]} />
-          <meshStandardMaterial color="#f8fafc" roughness={0.5} />
+          <meshStandardMaterial color="#e5e7eb" roughness={0.5} />
         </mesh>
       </group>
 
-      {/* DC Barrel Jack */}
-      <group position={[-27.5, 6.8, 15.5]}>
+      {/* DC Barrel Jack (13.8 × 9.0 × 10.8mm) */}
+      <group position={[-28.2, 7.1, 14.7]}>
         <mesh castShadow receiveShadow>
-          <boxGeometry args={[13.5, 9.2, 9]} />
-          <meshStandardMaterial color="#18202c" roughness={0.62} metalness={0.12} />
+          <boxGeometry args={[13.8, 10.6, 9.0]} />
+          <meshStandardMaterial color="#1a1d22" roughness={0.62} metalness={0.1} />
         </mesh>
-        <mesh position={[-6.8, 0, 0]} rotation={[0, 0, Math.PI / 2]}>
-          <cylinderGeometry args={[2.8, 2.8, 0.4, 18]} />
-          <meshStandardMaterial color="#05070b" roughness={0.9} />
+        <mesh position={[-6.9, 0, 0]} rotation={[0, 0, Math.PI / 2]}>
+          <cylinderGeometry args={[2.8, 2.8, 0.3, 20]} />
+          <meshStandardMaterial color="#07080a" roughness={0.92} />
         </mesh>
-        <mesh position={[-6.6, 0, 0]} rotation={[0, 0, Math.PI / 2]}>
-          <cylinderGeometry args={[0.85, 0.85, 1.2, 12]} />
-          <meshStandardMaterial color="#cbd5e1" metalness={0.9} roughness={0.2} />
+        <mesh position={[-6.65, 0, 0]} rotation={[0, 0, Math.PI / 2]}>
+          <cylinderGeometry args={[0.9, 0.9, 1.4, 14]} />
+          <meshStandardMaterial color="#d1d5db" metalness={0.9} roughness={0.2} />
         </mesh>
       </group>
 
-      {/* 5V Voltage regulator (SOT-223) + electrolytic capacitors */}
-      <mesh position={[-16, 3.3, 15]} castShadow>
-        <boxGeometry args={[6.2, 1.8, 4.4]} />
-        <meshStandardMaterial color="#111827" roughness={0.65} />
+      {/* Tactile Reset Switch near USB */}
+      <group position={[-24.5, 2.7, -21.3]}>
+        <mesh castShadow>
+          <boxGeometry args={[5.4, 1.8, 5.4]} />
+          <meshStandardMaterial color="#c4ccd4" metalness={0.82} roughness={0.28} />
+        </mesh>
+        <mesh position={[0, 1.3, 0]} castShadow>
+          <cylinderGeometry args={[1.55, 1.65, 1.4, 18]} />
+          <meshStandardMaterial color="#d1d5db" roughness={0.42} />
+        </mesh>
+      </group>
+
+      {/* ATmega16U2 USB-to-Serial QFN-32 + 16MHz crystal */}
+      <mesh position={[-11.9, 2.35, -11.9]} castShadow>
+        <boxGeometry args={[5.2, 1.0, 5.2]} />
+        <meshStandardMaterial color="#181b20" roughness={0.58} />
       </mesh>
-      <mesh position={[-16, 5.1, 7.5]} castShadow>
-        <cylinderGeometry args={[2.5, 2.5, 5.2, 18]} />
-        <meshStandardMaterial color="#cbd5e1" metalness={0.82} roughness={0.26} />
-      </mesh>
-      <mesh position={[-9.5, 5.1, 7.5]} castShadow>
-        <cylinderGeometry args={[2.5, 2.5, 5.2, 18]} />
-        <meshStandardMaterial color="#cbd5e1" metalness={0.82} roughness={0.26} />
+      <mesh position={[-7.2, 2.8, -2.9]} castShadow>
+        <boxGeometry args={[8.5, 1.8, 3.2]} />
+        <meshStandardMaterial color="#d1d5db" metalness={0.88} roughness={0.22} />
       </mesh>
 
-      {/* 16 MHz silver crystal oscillator */}
-      <mesh position={[-7, 3.6, -5.5]} castShadow>
-        <boxGeometry args={[8.5, 2.2, 3.4]} />
-        <meshStandardMaterial color="#e2e8f0" metalness={0.9} roughness={0.2} />
+      {/* 5V Regulator (SOT-223) + 2× 47uF SMD Aluminum Electrolytic Capacitors */}
+      <mesh position={[-14.8, 2.6, 13.6]} castShadow>
+        <boxGeometry args={[5.5, 1.5, 4.2]} />
+        <meshStandardMaterial color="#16191e" roughness={0.62} />
+      </mesh>
+      <mesh position={[-15.0, 4.5, 6.2]} castShadow>
+        <cylinderGeometry args={[2.3, 2.3, 5.2, 20]} />
+        <meshStandardMaterial color="#cfd6de" metalness={0.84} roughness={0.25} />
+      </mesh>
+      <mesh position={[-9.5, 4.5, 6.2]} castShadow>
+        <cylinderGeometry args={[2.3, 2.3, 5.2, 20]} />
+        <meshStandardMaterial color="#cfd6de" metalness={0.84} roughness={0.25} />
       </mesh>
 
-      {/* ATmega328P DIP-28 IC on socket with silver pin rows & pin-1 notch */}
-      <group position={[11, 2.4, 3.5]}>
-        {/* Socket */}
-        <mesh position={[0, 1.0, 0]} castShadow receiveShadow>
-          <boxGeometry args={[30, 2.0, 9.8]} />
-          <meshStandardMaterial color="#1e293b" roughness={0.75} />
+      {/* ATmega328P DIP-28 IC in 28-pin socket with 14+14 silver leads */}
+      <group position={[11.0, 1.85, 6.6]}>
+        <mesh position={[0, 1.1, 0]} castShadow receiveShadow>
+          <boxGeometry args={[36.2, 2.2, 9.6]} />
+          <meshStandardMaterial color="#1c2026" roughness={0.72} />
         </mesh>
-        {/* IC body */}
-        <mesh position={[0, 2.7, 0]} castShadow>
-          <boxGeometry args={[27.5, 2.4, 7.8]} />
-          <meshStandardMaterial color="#0b1018" roughness={0.55} metalness={0.12} />
+        <mesh position={[0, 2.9, 0]} castShadow>
+          <boxGeometry args={[34.8, 2.4, 7.6]} />
+          <meshStandardMaterial color="#12151a" roughness={0.52} metalness={0.1} />
         </mesh>
-        {/* Pin-1 semicircular notch */}
-        <mesh position={[-13.5, 3.92, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <circleGeometry args={[1.3, 14]} />
-          <meshStandardMaterial color="#334155" roughness={0.7} />
+        {/* Pin-1 notch */}
+        <mesh position={[-17.1, 4.12, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+          <circleGeometry args={[1.25, 14]} />
+          <meshStandardMaterial color="#2c323c" roughness={0.7} />
         </mesh>
-        {/* Metallic DIP leads */}
         {DIP_PIN_OFFSETS.map((px) => (
           <group key={px}>
-            <mesh position={[px, 2.0, -4.3]}>
-              <boxGeometry args={[0.7, 1.8, 0.9]} />
+            <mesh position={[px, 2.1, -4.15]}>
+              <boxGeometry args={[0.55, 1.7, 0.7]} />
               <meshStandardMaterial color="#cbd5e1" metalness={0.88} roughness={0.22} />
             </mesh>
-            <mesh position={[px, 2.0, 4.3]}>
-              <boxGeometry args={[0.7, 1.8, 0.9]} />
+            <mesh position={[px, 2.1, 4.15]}>
+              <boxGeometry args={[0.55, 1.7, 0.7]} />
               <meshStandardMaterial color="#cbd5e1" metalness={0.88} roughness={0.22} />
             </mesh>
           </group>
         ))}
       </group>
 
-      {/* ICSP 2x3 gold pin header on right edge */}
-      <group position={[29.5, 4.2, 2]}>
+      {/* ICSP 2×3 gold pin header */}
+      <group position={[29.6, 3.6, 2.2]}>
         <mesh position={[0, -0.8, 0]}>
-          <boxGeometry args={[5.2, 1.4, 7.6]} />
-          <meshStandardMaterial color="#111827" roughness={0.7} />
+          <boxGeometry args={[5.08, 1.6, 7.62]} />
+          <meshStandardMaterial color="#16191e" roughness={0.7} />
         </mesh>
-        {[-1.3, 1.3].map((ix) =>
-          [-2.3, 0, 2.3].map((iz) => (
-            <mesh key={`${ix}-${iz}`} position={[ix, 1.2, iz]}>
-              <cylinderGeometry args={[0.35, 0.35, 3.8, 8]} />
-              <meshStandardMaterial color="#eab308" metalness={0.9} roughness={0.22} />
+        {[-1.27, 1.27].map((ix) =>
+          [-2.54, 0, 2.54].map((iz) => (
+            <mesh key={`${ix}-${iz}`} position={[ix, 1.5, iz]}>
+              <cylinderGeometry args={[0.32, 0.32, 4.2, 8]} />
+              <meshStandardMaterial color="#d4af37" metalness={0.9} roughness={0.22} />
             </mesh>
           ))
         )}
       </group>
 
-      {/* Top digital female pin header strip (aligned with pins D13..D2 at z = -23) */}
-      <group position={[9, 6.2, -23]}>
-        <mesh castShadow receiveShadow>
-          <boxGeometry args={[48, 7.6, 3.2]} />
-          <meshStandardMaterial color="#111827" roughness={0.58} />
-        </mesh>
-        <mesh position={[0, 3.82, 0]}>
-          <boxGeometry args={[46.5, 0.12, 1.2]} />
-          <meshStandardMaterial color="#020617" roughness={0.9} />
-        </mesh>
-      </group>
+      {/* Real 2.54mm female header strips aligned to exact Uno R3 pin coordinates */}
+      <FemaleHeaderStrip pinXs={UNO_TOP_J3_XS} z={-24.2} />
+      <FemaleHeaderStrip pinXs={UNO_TOP_J1_XS} z={-24.2} />
+      <FemaleHeaderStrip pinXs={UNO_BOT_PWR_XS} z={24.2} />
+      <FemaleHeaderStrip pinXs={UNO_BOT_ANALOG_XS} z={24.2} />
 
-      {/* Bottom power/analog female pin header strip (aligned with 5V..A2 at z = 23) */}
-      <group position={[8, 6.2, 23]}>
-        <mesh castShadow receiveShadow>
-          <boxGeometry args={[38, 7.6, 3.2]} />
-          <meshStandardMaterial color="#111827" roughness={0.58} />
-        </mesh>
-        <mesh position={[0, 3.82, 0]}>
-          <boxGeometry args={[36.5, 0.12, 1.2]} />
-          <meshStandardMaterial color="#020617" roughness={0.9} />
-        </mesh>
-      </group>
-
-      {/* Power ON green SMD LED + TX/RX indicator LEDs */}
-      <mesh position={[20, 3.0, -14]}>
-        <boxGeometry args={[2.4, 1.1, 1.8]} />
+      {/* ON (green) + L/TX/RX (amber) SMD status LEDs */}
+      <mesh position={[21.5, 2.3, -13.5]}>
+        <boxGeometry args={[2.0, 0.9, 1.2]} />
         <meshStandardMaterial
           color="#22c55e"
           emissive={isPowered ? '#22c55e' : '#064e3b'}
-          emissiveIntensity={isPowered ? 2.1 : 0.25}
+          emissiveIntensity={isPowered ? 1.5 : 0.12}
         />
       </mesh>
-      <mesh position={[-11, 3.0, -13.5]}>
-        <boxGeometry args={[2.0, 1.0, 1.4]} />
+      <mesh position={[-3.5, 2.3, -13.5]}>
+        <boxGeometry args={[2.0, 0.9, 1.2]} />
         <meshStandardMaterial
           color="#f59e0b"
           emissive={isPowered ? '#f59e0b' : '#451a03'}
-          emissiveIntensity={isPowered ? 1.1 : 0.15}
+          emissiveIntensity={isPowered ? 0.9 : 0.1}
         />
       </mesh>
-      <mesh position={[-11, 3.0, -10.5]}>
-        <boxGeometry args={[2.0, 1.0, 1.4]} />
+    </group>
+  );
+}
+
+function Led5mmMesh3D({ simResult }: { simResult?: ComponentSimResult }) {
+  const lit = Boolean(simResult?.ledLit);
+  const brightness = simResult?.ledBrightness ?? 0;
+  const emissiveIntensity = lit ? 0.5 + brightness * 2.2 : 0.04;
+  const bodyColor = lit ? '#ef4444' : '#b91c1c';
+  const flangeGeometry = useMemo(() => createLedFlangeGeometry(), []);
+
+  useEffect(() => {
+    return () => {
+      flangeGeometry.dispose();
+    };
+  }, [flangeGeometry]);
+
+  return (
+    <group>
+      {/* Tinned through-hole solder pads at real 2.54mm pitch (x = ±1.27mm) */}
+      <mesh position={[-1.27, 0.18, 0]}>
+        <cylinderGeometry args={[0.85, 0.85, 0.36, 16]} />
+        <meshStandardMaterial color="#cfd6de" metalness={0.86} roughness={0.24} />
+      </mesh>
+      <mesh position={[1.27, 0.18, 0]}>
+        <cylinderGeometry args={[0.85, 0.85, 0.36, 16]} />
+        <meshStandardMaterial color="#cfd6de" metalness={0.86} roughness={0.24} />
+      </mesh>
+
+      {/* Square 0.5mm tinned copper leads (Anode left -1.27, Cathode right +1.27) */}
+      <mesh position={[-1.27, 3.6, 0]} castShadow>
+        <boxGeometry args={[0.5, 6.8, 0.5]} />
+        <meshStandardMaterial color="#d8dee6" metalness={0.9} roughness={0.2} />
+      </mesh>
+      <mesh position={[1.27, 3.6, 0]} castShadow>
+        <boxGeometry args={[0.5, 6.8, 0.5]} />
+        <meshStandardMaterial color="#d8dee6" metalness={0.9} roughness={0.2} />
+      </mesh>
+
+      {/* Internal lead frame: slender anode post + wider cathode reflector cup */}
+      <mesh position={[-0.95, 9.2, 0]}>
+        <boxGeometry args={[0.42, 3.6, 0.42]} />
+        <meshStandardMaterial color="#e2e8f0" metalness={0.92} roughness={0.18} />
+      </mesh>
+      <mesh position={[0.85, 9.5, 0]}>
+        <boxGeometry args={[1.35, 2.7, 0.55]} />
+        <meshStandardMaterial color="#e2e8f0" metalness={0.92} roughness={0.18} />
+      </mesh>
+
+      {/* Real 5.8mm base flange with flat cathode side */}
+      <mesh geometry={flangeGeometry} position={[0, 6.8, 0]} castShadow>
         <meshStandardMaterial
-          color="#f59e0b"
-          emissive="#451a03"
-          emissiveIntensity={0.15}
+          color={bodyColor}
+          emissive={lit ? '#dc2626' : '#450a0a'}
+          emissiveIntensity={emissiveIntensity * 0.55}
+          roughness={0.22}
+          transparent
+          opacity={0.92}
         />
       </mesh>
 
-      {/* Tactile Reset Button with silver housing */}
-      <group position={[-25, 3.4, -22]}>
-        <mesh castShadow>
-          <boxGeometry args={[5.5, 2.0, 5.5]} />
-          <meshStandardMaterial color="#cbd5e1" metalness={0.85} roughness={0.25} />
-        </mesh>
-        <mesh position={[0, 1.5, 0]} castShadow>
-          <cylinderGeometry args={[1.6, 1.7, 1.8, 16]} />
-          <meshStandardMaterial color="#ef4444" roughness={0.38} />
-        </mesh>
-      </group>
+      {/* T-1 3/4 (5.0mm diameter) cylindrical epoxy body */}
+      <mesh position={[0, 10.4, 0]} castShadow>
+        <cylinderGeometry args={[2.5, 2.5, 5.2, 28]} />
+        <meshStandardMaterial
+          color={bodyColor}
+          emissive={lit ? '#ef4444' : '#450a0a'}
+          emissiveIntensity={emissiveIntensity}
+          roughness={0.16}
+          transparent
+          opacity={lit ? 0.94 : 0.72}
+        />
+      </mesh>
+
+      {/* Hemispherical 5.0mm dome */}
+      <mesh position={[0, 13.0, 0]} castShadow>
+        <sphereGeometry args={[2.5, 28, 18, 0, Math.PI * 2, 0, Math.PI / 2]} />
+        <meshStandardMaterial
+          color={bodyColor}
+          emissive={lit ? '#f87171' : '#450a0a'}
+          emissiveIntensity={emissiveIntensity}
+          roughness={0.12}
+          transparent
+          opacity={lit ? 0.96 : 0.75}
+        />
+      </mesh>
     </group>
   );
 }
@@ -319,100 +454,8 @@ export function BuiltinMesh3D({
     case 'arduino-uno':
       return <ArduinoUnoMesh3D simResult={simResult} />;
 
-    case 'led': {
-      const lit = Boolean(simResult?.ledLit);
-      const brightness = simResult?.ledBrightness ?? 0;
-      const emissiveIntensity = lit ? 0.45 + brightness * 3.2 : 0.08;
-      const bodyColor = lit ? '#ff4444' : '#b91c1c';
-
-      return (
-        <group>
-          {/* Metallic solder pads on workbench */}
-          <mesh position={[-2.5, 0.25, 0]}>
-            <cylinderGeometry args={[1.2, 1.2, 0.5, 14]} />
-            <meshStandardMaterial color="#cbd5e1" metalness={0.88} roughness={0.22} />
-          </mesh>
-          <mesh position={[2.5, 0.25, 0]}>
-            <cylinderGeometry args={[1.2, 1.2, 0.5, 14]} />
-            <meshStandardMaterial color="#cbd5e1" metalness={0.88} roughness={0.22} />
-          </mesh>
-          {/* Anode & cathode leads */}
-          <mesh position={[-2.5, 3.2, 0]} castShadow>
-            <cylinderGeometry args={[0.42, 0.42, 6.2, 10]} />
-            <meshStandardMaterial color="#d8e1eb" metalness={0.9} roughness={0.2} />
-          </mesh>
-          <mesh position={[2.5, 3.2, 0]} castShadow>
-            <cylinderGeometry args={[0.42, 0.42, 6.2, 10]} />
-            <meshStandardMaterial color="#d8e1eb" metalness={0.9} roughness={0.2} />
-          </mesh>
-          {/* Internal metal anvil & post visible inside translucent dome */}
-          <mesh position={[-1.1, 8.2, 0]}>
-            <boxGeometry args={[0.6, 3.8, 0.6]} />
-            <meshStandardMaterial color="#e2e8f0" metalness={0.9} roughness={0.2} />
-          </mesh>
-          <mesh position={[1.0, 8.6, 0]}>
-            <boxGeometry args={[1.6, 2.8, 0.7]} />
-            <meshStandardMaterial color="#e2e8f0" metalness={0.9} roughness={0.2} />
-          </mesh>
-          {/* Base flange */}
-          <mesh position={[0, 6.3, 0]} castShadow>
-            <cylinderGeometry args={[4.4, 4.4, 1.4, 24]} />
-            <meshStandardMaterial
-              color={bodyColor}
-              emissive={lit ? '#ff2a2a' : '#450a0a'}
-              emissiveIntensity={emissiveIntensity * 0.6}
-              roughness={0.18}
-              transparent
-              opacity={0.9}
-            />
-          </mesh>
-          {/* Body cylinder */}
-          <mesh position={[0, 9.4, 0]} castShadow>
-            <cylinderGeometry args={[3.75, 3.75, 5.2, 24]} />
-            <meshStandardMaterial
-              color={bodyColor}
-              emissive={lit ? '#ff3b3b' : '#450a0a'}
-              emissiveIntensity={emissiveIntensity}
-              roughness={0.14}
-              transparent
-              opacity={lit ? 0.94 : 0.72}
-            />
-          </mesh>
-          {/* Glossy hemispherical dome */}
-          <mesh position={[0, 12.0, 0]} castShadow>
-            <sphereGeometry args={[3.75, 24, 18, 0, Math.PI * 2, 0, Math.PI / 2]} />
-            <meshStandardMaterial
-              color={bodyColor}
-              emissive={lit ? '#ff5555' : '#450a0a'}
-              emissiveIntensity={emissiveIntensity}
-              roughness={0.1}
-              transparent
-              opacity={lit ? 0.96 : 0.74}
-            />
-          </mesh>
-          {/* Live glow halo & soft point light when lit */}
-          {lit && (
-            <>
-              <mesh position={[0, 11.4, 0]}>
-                <sphereGeometry args={[5.0 + brightness * 2.2, 18, 18]} />
-                <meshBasicMaterial
-                  color="#ff4444"
-                  transparent
-                  opacity={0.09 + brightness * 0.36}
-                  depthWrite={false}
-                />
-              </mesh>
-              <pointLight
-                position={[0, 14, 0]}
-                color="#ff4d4d"
-                intensity={3 + brightness * 36}
-                distance={42}
-              />
-            </>
-          )}
-        </group>
-      );
-    }
+    case 'led':
+      return <Led5mmMesh3D simResult={simResult} />;
 
     case 'resistor': {
       const [b1, b2, b3] = getResistorBandColors(resistanceOhm);

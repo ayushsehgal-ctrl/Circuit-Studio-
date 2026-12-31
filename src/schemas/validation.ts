@@ -145,6 +145,7 @@ export const ComponentDefinitionSchema = z.object({
 });
 
 export const MAX_HEX_FILE_BYTES = 512 * 1024; // 512 KB max Intel HEX text
+export const MAX_SKETCH_FILE_BYTES = 256 * 1024; // 256 KB max .ino sketch source
 
 export const ComponentInstancePropertiesSchema = z.object({
   voltageV: z.number().finite().positive().max(1000).optional(),
@@ -152,6 +153,9 @@ export const ComponentInstancePropertiesSchema = z.object({
   closed: z.boolean().optional(),
   firmwareHex: z.string().max(MAX_HEX_FILE_BYTES).optional(),
   firmwareFileName: z.string().min(1).max(255).optional(),
+  sketchCode: z.string().max(MAX_SKETCH_FILE_BYTES).optional(),
+  sketchFileName: z.string().min(1).max(255).optional(),
+  boardFqbn: z.string().min(1).max(128).optional(),
 });
 
 export const ComponentInstanceSchema = z.object({
@@ -170,6 +174,7 @@ export const PinRefSchema = z.object({
 
 export const WireSchema = z.object({
   id: z.string().min(1).max(128),
+  label: z.string().min(1).max(32).optional(),
   from: PinRefSchema,
   to: PinRefSchema,
   color: z.string().min(1).max(32),
@@ -179,6 +184,7 @@ export const WireSchema = z.object({
 export const CircuitDataSchema = z.object({
   instances: z.array(ComponentInstanceSchema).max(2000),
   wires: z.array(WireSchema).max(5000),
+  nextWireNumber: z.number().int().positive().max(1_000_000).optional(),
 });
 
 export const ProjectManifestSchema = z.object({

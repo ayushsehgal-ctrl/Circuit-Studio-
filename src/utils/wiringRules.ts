@@ -9,7 +9,12 @@ import type {
 export const ARDUINO_PIN_WIRE_LIMIT = 1;
 export const DEFAULT_PIN_WIRE_LIMIT = 4;
 
-export type WireBlockCode = 'self-wire' | 'duplicate-wire' | 'pin-limit';
+export type WireBlockCode =
+  | 'self-wire'
+  | 'duplicate-wire'
+  | 'pin-limit'
+  | 'invalid-part'
+  | 'invalid-wire';
 
 export interface WireValidationOk {
   ok: true;
@@ -100,6 +105,120 @@ export function formatWireEndpoints(
   return `${fromText} → ${toText}`;
 }
 
+/**
+ * Parses the positive integer suffix of a wire label like "W1" or "W12".
+ */
+export function parseWireNumber(label: string | undefined): number | null {
+  if (!label) return null;
+  const m = /^W(\d+)$/i.exec(label.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+/**
+ * Ensures every wire in `circuit` has a stable, unique `W<n>` label and returns
+ * a normalized CircuitData with an up-to-date monotonic `nextWireNumber`.
+ * Existing valid unique labels are never renumbered.
+ */
+export function ensureCircuitWireLabels(circuit: CircuitData): CircuitData {
+  const used = new Set<number>();
+  let maxNum = 0;
+
+  for (const w of circuit.wires) {
+    const n = parseWireNumber(w.label);
+    if (n !== null && !used.has(n)) {
+      used.add(n);
+      if (n > maxNum) maxNum = n;
+    }
+  }
+
+  let cursor = 1;
+  const takeLowestUnused = (): number => {
+    while (used.has(cursor)) cursor += 1;
+    const assigned = cursor;
+    used.add(assigned);
+    if (assigned > maxNum) maxNum = assigned;
+    cursor += 1;
+    return assigned;
+  };
+
+  const seenInPass = new Set<number>();
+  let changed = false;
+  const nextWires = circuit.wires.map((w) => {
+    const n = parseWireNumber(w.label);
+    if (n !== null && !seenInPass.has(n)) {
+      seenInPass.add(n);
+      const canonical = `W${n}`;
+      if (w.label !== canonical) {
+        changed = true;
+        return { ...w, label: canonical };
+      }
+      return w;
+    }
+    changed = true;
+    return { ...w, label: `W${takeLowestUnused()}` };
+  });
+
+  const nextWireNumber = Math.max(circuit.nextWireNumber ?? 1, maxNum + 1);
+  if (!changed && circuit.nextWireNumber === nextWireNumber) {
+    return circuit;
+  }
+  return {
+    ...circuit,
+    wires: nextWires,
+    nextWireNumber,
+  };
+}
+
+/**
+ * Allocates the next stable wire label (e.g. "W3") and updated `nextWireNumber`
+ * without ever reusing a label currently in use or lower than `nextWireNumber`.
+ */
+export function allocateNextWireLabel(circuit: CircuitData): {
+  label: string;
+  nextWireNumber: number;
+} {
+  const used = new Set<number>();
+  let maxExisting = 0;
+  for (const w of circuit.wires) {
+    const n = parseWireNumber(w.label);
+    if (n !== null) {
+      used.add(n);
+      if (n > maxExisting) maxExisting = n;
+    }
+  }
+  let candidate = Math.max(circuit.nextWireNumber ?? 1, maxExisting + 1);
+  while (used.has(candidate)) {
+    candidate += 1;
+  }
+  return {
+    label: `W${candidate}`,
+    nextWireNumber: candidate + 1,
+  };
+}
+
+/**
+ * Returns the display label for a wire (falls back to W<index+1> if unlabelled).
+ */
+export function getWireDisplayLabel(wire: Pick<Wire, 'label'>, fallbackIndex = 0): string {
+  const trimmed = wire.label?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : `W${fallbackIndex + 1}`;
+}
+
+/**
+ * Formats a wire with its stable number and readable endpoints: "W1 · U1 D13 → D1 anode".
+ */
+export function formatWireSummary(
+  wire: Pick<Wire, 'label' | 'from' | 'to'>,
+  circuit: CircuitData,
+  library: Record<string, ComponentDefinition>,
+  fallbackIndex = 0
+): string {
+  const tag = getWireDisplayLabel(wire, fallbackIndex);
+  return `${tag} · ${formatWireEndpoints(wire, circuit, library)}`;
+}
+
 export function getPinWireLimit(
   pinRef: PinRef,
   circuit: CircuitData,
@@ -124,7 +243,8 @@ export function validateNewWire(
   from: PinRef,
   to: PinRef,
   circuit: CircuitData,
-  library: Record<string, ComponentDefinition>
+  library: Record<string, ComponentDefinition>,
+  ignoreWireId?: string
 ): WireValidationResult {
   const fromLabel = formatPinEndpoint(from, circuit, library);
   const toLabel = formatPinEndpoint(to, circuit, library);
@@ -138,7 +258,11 @@ export function validateNewWire(
     };
   }
 
-  const hasDuplicate = circuit.wires.some((w) =>
+  const activeWires = ignoreWireId
+    ? circuit.wires.filter((w) => w.id !== ignoreWireId)
+    : circuit.wires;
+
+  const hasDuplicate = activeWires.some((w) =>
     isSameWireConnection(w.from, w.to, from, to)
   );
   if (hasDuplicate) {
@@ -150,7 +274,7 @@ export function validateNewWire(
   }
 
   const fromLimit = getPinWireLimit(from, circuit, library);
-  const fromCount = countPinConnections(from, circuit.wires);
+  const fromCount = countPinConnections(from, activeWires);
   if (fromCount >= fromLimit) {
     return {
       ok: false,
@@ -162,7 +286,7 @@ export function validateNewWire(
   }
 
   const toLimit = getPinWireLimit(to, circuit, library);
-  const toCount = countPinConnections(to, circuit.wires);
+  const toCount = countPinConnections(to, activeWires);
   if (toCount >= toLimit) {
     return {
       ok: false,
@@ -172,6 +296,91 @@ export function validateNewWire(
       limit: toLimit,
     };
   }
+
+  return { ok: true };
+}
+
+/**
+ * Validates reconnecting one end of an existing wire to a new pin.
+ */
+export function validateReconnectWireEnd(
+  wireId: string,
+  end: 'from' | 'to',
+  newPin: PinRef,
+  circuit: CircuitData,
+  library: Record<string, ComponentDefinition>
+): WireValidationResult {
+  const wire = circuit.wires.find((w) => w.id === wireId);
+  if (!wire) {
+    return { ok: false, code: 'invalid-wire', message: 'Wire not found.' };
+  }
+  const nextFrom = end === 'from' ? newPin : wire.from;
+  const nextTo = end === 'to' ? newPin : wire.to;
+  return validateNewWire(nextFrom, nextTo, circuit, library, wireId);
+}
+
+/**
+ * Validates inserting a two-pin component instance in series into an existing wire.
+ * The wire (A -> B) will be split into (A -> partPinA) and (partPinB -> B).
+ */
+export function validateInsertInWire(
+  instanceId: string,
+  wireId: string,
+  circuit: CircuitData,
+  library: Record<string, ComponentDefinition>,
+  reversed = false
+): WireValidationResult {
+  const inst = circuit.instances.find((i) => i.id === instanceId);
+  const def = inst ? library[inst.componentId] : undefined;
+  if (!inst || !def || def.pins.length !== 2) {
+    return {
+      ok: false,
+      code: 'invalid-part',
+      message: 'Only two-pin components can be inserted into a wire.',
+    };
+  }
+
+  const wire = circuit.wires.find((w) => w.id === wireId);
+  if (!wire) {
+    return {
+      ok: false,
+      code: 'invalid-wire',
+      message: 'Selected wire no longer exists.',
+    };
+  }
+
+  if (wire.from.instanceId === instanceId || wire.to.instanceId === instanceId) {
+    return {
+      ok: false,
+      code: 'self-wire',
+      message: `${inst.label} is already connected to ${getWireDisplayLabel(wire)}.`,
+    };
+  }
+
+  const entryPin: PinRef = {
+    instanceId,
+    pinId: reversed ? def.pins[1].id : def.pins[0].id,
+  };
+  const exitPin: PinRef = {
+    instanceId,
+    pinId: reversed ? def.pins[0].id : def.pins[1].id,
+  };
+
+  // Simulate removing `wire` and adding the two new segments sequentially
+  const wiresWithoutTarget = circuit.wires.filter((w) => w.id !== wireId);
+  const tempCircuit1: CircuitData = { ...circuit, wires: wiresWithoutTarget };
+  const check1 = validateNewWire(wire.from, entryPin, tempCircuit1, library);
+  if (!check1.ok) return check1;
+
+  const tempCircuit2: CircuitData = {
+    ...circuit,
+    wires: [
+      ...wiresWithoutTarget,
+      { id: '__temp_insert_1', from: wire.from, to: entryPin, color: wire.color },
+    ],
+  };
+  const check2 = validateNewWire(exitPin, wire.to, tempCircuit2, library);
+  if (!check2.ok) return check2;
 
   return { ok: true };
 }

@@ -10,6 +10,7 @@ const {
   ipcMain,
   protocol,
 } = require('electron');
+const { createArduinoCliService } = require('./arduinoCli.cjs');
 
 const APP_SCHEME = 'app';
 const APP_HOST = 'circuit-studio';
@@ -52,6 +53,7 @@ let pendingOpenCspPath = null;
 let hasUnsavedChanges = false;
 let currentProjectTitle = 'Circuit Studio';
 let allowForceClose = false;
+let arduinoCli = null;
 
 function extractCspPathFromArgv(argv) {
   for (let i = 1; i < argv.length; i++) {
@@ -427,6 +429,113 @@ function registerIpcHandlers() {
     };
   });
 
+  ipcMain.handle('dialog:open-ino', async () => {
+    const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const res = await dialog.showOpenDialog(parent, {
+      title: 'Open Arduino Sketch (.ino)',
+      properties: ['openFile'],
+      filters: [
+        { name: 'Arduino Sketch (*.ino)', extensions: ['ino'] },
+        { name: 'All Files', extensions: ['*'] },
+      ],
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    const filePath = res.filePaths[0];
+    const text = await fs.promises.readFile(filePath, 'utf8');
+    return {
+      filePath,
+      name: path.basename(filePath),
+      text,
+    };
+  });
+
+  ipcMain.handle('dialog:save-ino', async (_event, args) => {
+    const { suggestedName, text } = args || {};
+    if (typeof text !== 'string') {
+      throw new Error('Invalid sketch payload.');
+    }
+    const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const defaultName =
+      typeof suggestedName === 'string' && suggestedName.trim().length > 0
+        ? suggestedName.trim().endsWith('.ino')
+          ? suggestedName.trim()
+          : `${suggestedName.trim()}.ino`
+        : 'Sketch.ino';
+
+    const res = await dialog.showSaveDialog(parent, {
+      title: 'Save Arduino Sketch (.ino)',
+      defaultPath: defaultName,
+      filters: [{ name: 'Arduino Sketch (*.ino)', extensions: ['ino'] }],
+    });
+    if (res.canceled || !res.filePath) return null;
+    const targetPath = res.filePath.toLowerCase().endsWith('.ino')
+      ? res.filePath
+      : `${res.filePath}.ino`;
+    await fs.promises.writeFile(targetPath, text, 'utf8');
+    return {
+      filePath: targetPath,
+      name: path.basename(targetPath),
+    };
+  });
+
+  // ==================== Arduino CLI (Main Process Only) ====================
+  const sendIdeLog = (text) => {
+    if (mainWindow && !mainWindow.isDestroyed() && text) {
+      mainWindow.webContents.send('arduino:log', String(text));
+    }
+  };
+
+  ipcMain.handle('arduino:status', async () => arduinoCli.getStatus());
+  ipcMain.handle('arduino:list-ports', async () => arduinoCli.listPorts());
+  ipcMain.handle('arduino:list-boards', async () => arduinoCli.listBoards());
+  ipcMain.handle('arduino:compile', async (_event, args) =>
+    arduinoCli.compileSketch(args || {}, sendIdeLog)
+  );
+  ipcMain.handle('arduino:upload', async (_event, args) =>
+    arduinoCli.uploadSketch(args || {}, sendIdeLog)
+  );
+
+  ipcMain.handle('arduino:monitor-start', async (_event, args) =>
+    arduinoCli.startSerialMonitor(args || {}, {
+      onData: (chunk) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('arduino:serial-data', chunk);
+        }
+      },
+      onClosed: (code) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('arduino:serial-closed', code);
+        }
+      },
+    })
+  );
+  ipcMain.handle('arduino:monitor-send', async (_event, text) =>
+    arduinoCli.sendSerialMonitor(text)
+  );
+  ipcMain.handle('arduino:monitor-stop', async () => arduinoCli.stopSerialMonitor());
+
+  ipcMain.handle('arduino:lib-list', async () => arduinoCli.libList());
+  ipcMain.handle('arduino:lib-search', async (_event, query) =>
+    arduinoCli.libSearch(query)
+  );
+  ipcMain.handle('arduino:lib-install', async (_event, name) =>
+    arduinoCli.libInstall(name, sendIdeLog)
+  );
+  ipcMain.handle('arduino:lib-uninstall', async (_event, name) =>
+    arduinoCli.libUninstall(name, sendIdeLog)
+  );
+
+  ipcMain.handle('arduino:core-list', async () => arduinoCli.listInstalledCores());
+  ipcMain.handle('arduino:core-search', async (_event, query) =>
+    arduinoCli.coreSearch(query)
+  );
+  ipcMain.handle('arduino:core-install', async (_event, id) =>
+    arduinoCli.coreInstall(id, sendIdeLog)
+  );
+  ipcMain.handle('arduino:core-uninstall', async (_event, id) =>
+    arduinoCli.coreUninstall(id, sendIdeLog)
+  );
+
   ipcMain.handle('file:consume-pending-csp', async () => {
     if (!pendingOpenCspPath) return null;
     const p = pendingOpenCspPath;
@@ -456,6 +565,7 @@ function registerIpcHandlers() {
 
 if (gotLock) {
   app.whenReady().then(() => {
+    arduinoCli = createArduinoCliService(app);
     if (!DEV_SERVER_URL) {
       registerAppProtocol();
     }
@@ -470,7 +580,16 @@ if (gotLock) {
     });
   });
 
+  app.on('before-quit', () => {
+    if (arduinoCli) {
+      arduinoCli.stopSerialMonitor();
+    }
+  });
+
   app.on('window-all-closed', () => {
+    if (arduinoCli) {
+      arduinoCli.stopSerialMonitor();
+    }
     if (process.platform !== 'darwin') {
       app.quit();
     }

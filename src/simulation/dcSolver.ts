@@ -343,6 +343,15 @@ export function solveCircuitDC(
     wiredPins.add(k2);
   }
 
+  // Internally tie Arduino Uno's 3 GND header pins (gnd1, gnd2, gnd3) and IOREF/5V to their board nets
+  for (const inst of circuit.instances) {
+    if (kindMap.get(inst.id) === 'arduino-uno') {
+      uf.union(pinKey(inst.id, 'gnd1'), pinKey(inst.id, 'gnd2'));
+      uf.union(pinKey(inst.id, 'gnd1'), pinKey(inst.id, 'gnd3'));
+      uf.union(pinKey(inst.id, '5v'), pinKey(inst.id, 'ioref'));
+    }
+  }
+
   // Assign compact integer net IDs
   const rootToNetId = new Map<string, number>();
   let nextNetId = 0;
@@ -405,7 +414,10 @@ export function solveCircuitDC(
       const v33Net = getNet(inst.id, '3v3');
       arduinoGndNets.set(inst.id, gndNet);
 
-      const hasGndWire = wiredPins.has(pinKey(inst.id, 'gnd1'));
+      const hasGndWire =
+        wiredPins.has(pinKey(inst.id, 'gnd1')) ||
+        wiredPins.has(pinKey(inst.id, 'gnd2')) ||
+        wiredPins.has(pinKey(inst.id, 'gnd3'));
       const has5vWire = wiredPins.has(pinKey(inst.id, '5v'));
       const has33vWire = wiredPins.has(pinKey(inst.id, '3v3'));
       const hasAnyGpioWire = ARDUINO_UNO_PIN_MAP.some((m) =>

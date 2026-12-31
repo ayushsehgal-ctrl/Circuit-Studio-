@@ -1,70 +1,304 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useThree } from '@react-three/fiber';
 import type { ThreeEvent } from '@react-three/fiber';
-import { Grid, Html, OrbitControls } from '@react-three/drei';
+import { Grid, Html, Line, OrbitControls } from '@react-three/drei';
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
 import * as THREE from 'three';
 import { useCircuitStore } from '../store/useCircuitStore';
-import type { ComponentInstance, PinType, Vec2 } from '../types/circuit';
+import type { ComponentInstance, PinRef, PinType, Vec2, Vec3 } from '../types/circuit';
 import { findPin, getPinWorld3D } from '../utils/geometry';
+import { computePinCallouts, type PinCallout } from '../utils/pinLabels';
 import { getCircuitBounds2D, routeCircuitWires } from '../utils/wireRouting';
+import {
+  getWireDisplayLabel,
+  samePinRef,
+  validateReconnectWireEnd,
+} from '../utils/wiringRules';
 import { BuiltinMesh3D, CustomMesh3D } from './BuiltinModels3D';
+import { PartContextMenu, type PartContextMenuState } from './PartContextMenu';
 
 const DEG_TO_RAD = Math.PI / 180;
+const WIRE_SNAP_THRESHOLD_3D = 7.5; // mm planar/3D threshold
+const WIRE_DRAG_START_PX_3D = 4;
+
+interface WireEndDrag3D {
+  wireId: string;
+  end: 'from' | 'to';
+  fixedPos: Vec3;
+  originalPin: PinRef;
+  color: string;
+  startClient: Vec2;
+  currentPoint: Vec3;
+  active: boolean;
+  snapTarget: { pinRef: PinRef; pos: Vec3 } | null;
+  blockedTarget: { pinRef: PinRef; pos: Vec3; message: string } | null;
+}
 
 const PIN_COLORS: Record<PinType, string> = {
-  power: '#ef4444',
-  ground: '#94a3b8',
-  digital: '#38bdf8',
-  analog: '#a855f7',
-  pwm: '#10b981',
-  communication: '#f59e0b',
-  passive: '#f59e0b',
+  power: '#dc2626',
+  ground: '#71717a',
+  digital: '#3b82f6',
+  analog: '#8b5cf6',
+  pwm: '#059669',
+  communication: '#d97706',
+  passive: '#a1a1aa',
 };
-
-const KEY_ARDUINO_PIN_IDS = new Set([
-  'd13',
-  'd9',
-  'd8',
-  'd2',
-  '5v',
-  'gnd1',
-  'a0',
-]);
 
 type CameraPreset = 'fit' | 'top';
 
+const labelTextureCache = new Map<string, { texture: THREE.CanvasTexture; aspect: number }>();
+
+function getPinLabelTexture(
+  text: string,
+  isLight: boolean,
+  highlighted: boolean
+): { texture: THREE.CanvasTexture; aspect: number } {
+  const key = `${text}|${isLight ? 'L' : 'D'}|${highlighted ? 'H' : 'N'}`;
+  const cached = labelTextureCache.get(key);
+  if (cached) return cached;
+
+  const canvas = document.createElement('canvas');
+  const fontSize = 36;
+  const padX = 12;
+  const padY = 8;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    const tex = new THREE.CanvasTexture(canvas);
+    return { texture: tex, aspect: 2 };
+  }
+
+  ctx.font = `700 ${fontSize}px ui-monospace, "Cascadia Mono", Consolas, monospace`;
+  const textWidth = Math.ceil(ctx.measureText(text).width);
+  canvas.width = Math.max(40, textWidth + padX * 2);
+  canvas.height = fontSize + padY * 2;
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = highlighted
+    ? '#2563eb'
+    : isLight
+      ? 'rgba(244, 245, 246, 0.92)'
+      : 'rgba(24, 26, 30, 0.90)';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  ctx.strokeStyle = highlighted
+    ? '#2563eb'
+    : isLight
+      ? 'rgba(113, 113, 122, 0.35)'
+      : 'rgba(113, 113, 122, 0.42)';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(1, 1, canvas.width - 2, canvas.height - 2);
+
+  ctx.font = `700 ${fontSize}px ui-monospace, "Cascadia Mono", Consolas, monospace`;
+  ctx.fillStyle = highlighted ? '#ffffff' : isLight ? '#18181b' : '#e4e4e7';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, canvas.width / 2, canvas.height / 2 + 1);
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.minFilter = THREE.LinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.needsUpdate = true;
+
+  const entry = { texture, aspect: canvas.width / canvas.height };
+  labelTextureCache.set(key, entry);
+  return entry;
+}
+
+function PinCallout3D({
+  callout,
+  labelY,
+  isLight,
+  highlighted,
+}: {
+  callout: PinCallout;
+  labelY: number;
+  isLight: boolean;
+  highlighted: boolean;
+}) {
+  const { texture, aspect } = useMemo(
+    () => getPinLabelTexture(callout.label, isLight, highlighted),
+    [callout.label, isLight, highlighted]
+  );
+
+  const planeH = callout.isDenseRow ? 2.15 : 2.6;
+  const planeW = planeH * aspect;
+
+  let cx = callout.elbowX;
+  let cz = callout.elbowY;
+  let zRot = 0;
+
+  if (callout.isDenseRow) {
+    // Rotate text vertically along the Z axis so 2.54mm-pitched pins never overlap
+    zRot = Math.PI / 2;
+    const sign = callout.side === 'top' ? -1 : 1;
+    cz = callout.elbowY + sign * (planeW / 2 + 0.55);
+  } else if (callout.side === 'left') {
+    cx = callout.elbowX - planeW / 2 - 0.5;
+  } else if (callout.side === 'right') {
+    cx = callout.elbowX + planeW / 2 + 0.5;
+  } else if (callout.side === 'top') {
+    cz = callout.elbowY - planeH / 2 - 0.5;
+  } else {
+    cz = callout.elbowY + planeH / 2 + 0.5;
+  }
+
+  const pinPos = callout.pin.position3D;
+  const leaderPoints = useMemo<Array<[number, number, number]>>(
+    () => [
+      [pinPos.x, pinPos.y, pinPos.z],
+      [callout.elbowX, labelY, callout.elbowY],
+    ],
+    [pinPos.x, pinPos.y, pinPos.z, callout.elbowX, labelY, callout.elbowY]
+  );
+
+  return (
+    <group>
+      <Line
+        points={leaderPoints}
+        color={highlighted ? '#3b82f6' : isLight ? '#71717a' : '#636873'}
+        lineWidth={highlighted ? 1.5 : 1}
+      />
+      <mesh
+        position={[cx, labelY, cz]}
+        rotation={[-Math.PI / 2, 0, zRot]}
+        renderOrder={5}
+      >
+        <planeGeometry args={[planeW, planeH]} />
+        <meshBasicMaterial
+          map={texture}
+          transparent
+          depthWrite={false}
+          side={THREE.DoubleSide}
+        />
+      </mesh>
+    </group>
+  );
+}
+
+const wireBadgeTextureCache = new Map<
+  string,
+  { texture: THREE.CanvasTexture; aspect: number }
+>();
+
+function getWireBadgeTexture(
+  label: string,
+  wireColor: string,
+  isLight: boolean,
+  selected: boolean
+): { texture: THREE.CanvasTexture; aspect: number } {
+  const key = `${label}|${wireColor}|${isLight ? 'L' : 'D'}|${selected ? 'S' : 'N'}`;
+  const cached = wireBadgeTextureCache.get(key);
+  if (cached) return cached;
+
+  const canvas = document.createElement('canvas');
+  const fontSize = 34;
+  const padX = 14;
+  const padY = 8;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    const tex = new THREE.CanvasTexture(canvas);
+    return { texture: tex, aspect: 1.6 };
+  }
+
+  ctx.font = `700 ${fontSize}px ui-monospace, "Cascadia Mono", Consolas, monospace`;
+  const textWidth = Math.ceil(ctx.measureText(label).width);
+  canvas.width = Math.max(54, textWidth + padX * 2);
+  canvas.height = fontSize + padY * 2;
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const r = 10;
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.beginPath();
+  ctx.moveTo(r, 2);
+  ctx.lineTo(w - r, 2);
+  ctx.quadraticCurveTo(w - 2, 2, w - 2, r);
+  ctx.lineTo(w - 2, h - r);
+  ctx.quadraticCurveTo(w - 2, h - 2, w - r, h - 2);
+  ctx.lineTo(r, h - 2);
+  ctx.quadraticCurveTo(2, h - 2, 2, h - r);
+  ctx.lineTo(2, r);
+  ctx.quadraticCurveTo(2, 2, r, 2);
+  ctx.closePath();
+
+  ctx.fillStyle = selected
+    ? '#2563eb'
+    : isLight
+      ? 'rgba(255, 255, 255, 0.96)'
+      : 'rgba(24, 26, 30, 0.94)';
+  ctx.fill();
+
+  ctx.strokeStyle = selected ? '#2563eb' : wireColor;
+  ctx.lineWidth = 4;
+  ctx.stroke();
+
+  ctx.font = `700 ${fontSize}px ui-monospace, "Cascadia Mono", Consolas, monospace`;
+  ctx.fillStyle = selected ? '#ffffff' : isLight ? '#18181b' : '#f4f4f5';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, w / 2, h / 2 + 1);
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.minFilter = THREE.LinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.needsUpdate = true;
+
+  const entry = { texture, aspect: w / h };
+  wireBadgeTextureCache.set(key, entry);
+  return entry;
+}
+
 function Wire3D({
+  wireId,
+  wireLabel,
   from,
   to,
   routedPoints2D,
   wireIndex,
   color,
+  isLight,
   selected,
   energized,
+  dimmed,
+  onEntityPointerDown,
   onSelect,
+  onWireHoverChange,
+  onStartWireDrag,
 }: {
+  wireId: string;
+  wireLabel: string;
   from: { x: number; y: number; z: number };
   to: { x: number; y: number; z: number };
   routedPoints2D?: Vec2[];
   wireIndex: number;
   color: string;
+  isLight: boolean;
   selected: boolean;
   energized: boolean;
+  dimmed: boolean;
+  onEntityPointerDown: () => void;
   onSelect: () => void;
+  onWireHoverChange: (hovered: boolean) => void;
+  onStartWireDrag: (
+    wireId: string,
+    hitPoint: THREE.Vector3,
+    clientX: number,
+    clientY: number
+  ) => void;
 }) {
-  const geometry = useMemo(() => {
+  const { geometry, midPoint } = useMemo(() => {
     const start = new THREE.Vector3(from.x, from.y, from.z);
     const end = new THREE.Vector3(to.x, to.y, to.z);
-    const laneY = 2.6 + (wireIndex % 5) * 0.65;
+    const laneY = 2.2 + (wireIndex % 5) * 0.6;
 
     const controlPts: THREE.Vector3[] = [];
     controlPts.push(start);
 
     if (routedPoints2D && routedPoints2D.length >= 3) {
-      // Short vertical riser from pin if pin is elevated (e.g. Arduino header)
-      const startLift = from.y > 5 ? from.y + 2.2 : Math.max(from.y + 1.8, laneY);
-      const endLift = to.y > 5 ? to.y + 2.2 : Math.max(to.y + 1.8, laneY);
+      const startLift = from.y > 5 ? from.y + 2.0 : Math.max(from.y + 1.6, laneY);
+      const endLift = to.y > 5 ? to.y + 2.0 : Math.max(to.y + 1.6, laneY);
 
       const firstMid = routedPoints2D[1];
       const lastMid = routedPoints2D[routedPoints2D.length - 2];
@@ -89,7 +323,7 @@ function Wire3D({
       controlPts.push(new THREE.Vector3(to.x, endLift, to.z));
     } else {
       const dist = start.distanceTo(end);
-      const lowArch = Math.max(3.5, Math.min(9.5, dist * 0.1));
+      const lowArch = Math.max(3.2, Math.min(8.5, dist * 0.1));
       const midY = Math.max(start.y, end.y) + lowArch;
       const mid1 = new THREE.Vector3().lerpVectors(start, end, 0.25);
       const mid2 = new THREE.Vector3().lerpVectors(start, end, 0.75);
@@ -100,7 +334,6 @@ function Wire3D({
 
     controlPts.push(end);
 
-    // Deduplicate very close consecutive points for stable CatmullRomCurve3 tangents
     const cleaned: THREE.Vector3[] = [controlPts[0]];
     for (let i = 1; i < controlPts.length; i++) {
       if (controlPts[i].distanceTo(cleaned[cleaned.length - 1]) > 0.25) {
@@ -111,11 +344,22 @@ function Wire3D({
       cleaned.push(end.clone().add(new THREE.Vector3(0, 0.5, 0)));
     }
 
-    const curve = new THREE.CatmullRomCurve3(cleaned, false, 'catmullrom', 0.25);
+    const curve = new THREE.CatmullRomCurve3(cleaned, false, 'catmullrom', 0.22);
     const tubularSegments = Math.max(24, Math.min(72, cleaned.length * 10));
-    const radius = selected ? 0.85 : 0.58;
-    return new THREE.TubeGeometry(curve, tubularSegments, radius, 8, false);
+    const radius = selected ? 0.78 : 0.52;
+    const mid = curve.getPointAt(0.5);
+    return {
+      geometry: new THREE.TubeGeometry(curve, tubularSegments, radius, 8, false),
+      midPoint: mid,
+    };
   }, [from.x, from.y, from.z, to.x, to.y, to.z, routedPoints2D, wireIndex, selected]);
+
+  const badge = useMemo(
+    () => getWireBadgeTexture(wireLabel, color, isLight, selected),
+    [wireLabel, color, isLight, selected]
+  );
+  const badgeH = 3.2;
+  const badgeW = badgeH * badge.aspect;
 
   useEffect(() => {
     return () => {
@@ -124,33 +368,135 @@ function Wire3D({
   }, [geometry]);
 
   return (
-    <mesh
-      geometry={geometry}
-      castShadow
-      onClick={(e) => {
-        e.stopPropagation();
-        onSelect();
-      }}
-    >
-      <meshStandardMaterial
-        color={selected ? '#ffffff' : color}
-        emissive={selected ? '#38bdf8' : energized ? '#f59e0b' : '#000000'}
-        emissiveIntensity={selected ? 0.55 : energized ? 0.25 : 0}
-        roughness={0.38}
-        metalness={0.12}
-      />
-    </mesh>
+    <group>
+      <mesh
+        geometry={geometry}
+        castShadow={!dimmed}
+        onPointerOver={(e) => {
+          e.stopPropagation();
+          onWireHoverChange(true);
+        }}
+        onPointerOut={(e) => {
+          e.stopPropagation();
+          onWireHoverChange(false);
+        }}
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          if (e.button !== 0) return;
+          onEntityPointerDown();
+          onSelect();
+          onStartWireDrag(
+            wireId,
+            e.point.clone(),
+            e.nativeEvent.clientX,
+            e.nativeEvent.clientY
+          );
+        }}
+        onClick={(e) => {
+          e.stopPropagation();
+        }}
+      >
+        <meshStandardMaterial
+          color={selected ? '#3b82f6' : color}
+          emissive={selected ? '#1d4ed8' : energized ? '#d97706' : '#000000'}
+          emissiveIntensity={selected ? 0.35 : energized ? 0.2 : 0}
+          roughness={0.42}
+          metalness={0.1}
+          transparent={dimmed}
+          opacity={dimmed ? 0.22 : 1}
+        />
+      </mesh>
+
+      {/* Stable 3D wire number badge (W1, W2...) */}
+      {!dimmed && (
+        <sprite
+          position={[midPoint.x, midPoint.y + 2.4, midPoint.z]}
+          scale={[badgeW, badgeH, 1]}
+          renderOrder={8}
+        >
+          <spriteMaterial
+            map={badge.texture}
+            transparent
+            depthTest={false}
+            depthWrite={false}
+          />
+        </sprite>
+      )}
+    </group>
+  );
+}
+
+function WireDragPreview3D({ drag }: { drag: WireEndDrag3D }) {
+  const endPos = drag.snapTarget ? drag.snapTarget.pos : drag.currentPoint;
+  const geometry = useMemo(() => {
+    const start = new THREE.Vector3(drag.fixedPos.x, drag.fixedPos.y, drag.fixedPos.z);
+    const end = new THREE.Vector3(endPos.x, endPos.y, endPos.z);
+    const dist = start.distanceTo(end);
+    const archY = Math.max(start.y, end.y) + Math.max(4, Math.min(14, dist * 0.16));
+    const mid1 = new THREE.Vector3().lerpVectors(start, end, 0.3);
+    const mid2 = new THREE.Vector3().lerpVectors(start, end, 0.7);
+    mid1.y = archY;
+    mid2.y = archY;
+    const curve = new THREE.CatmullRomCurve3([start, mid1, mid2, end]);
+    return new THREE.TubeGeometry(curve, 32, 0.62, 8, false);
+  }, [drag.fixedPos.x, drag.fixedPos.y, drag.fixedPos.z, endPos.x, endPos.y, endPos.z]);
+
+  useEffect(() => {
+    return () => geometry.dispose();
+  }, [geometry]);
+
+  return (
+    <group>
+      <mesh geometry={geometry}>
+        <meshStandardMaterial
+          color={drag.snapTarget ? '#3b82f6' : drag.color}
+          emissive={drag.snapTarget ? '#2563eb' : '#000000'}
+          emissiveIntensity={drag.snapTarget ? 0.35 : 0}
+          roughness={0.35}
+        />
+      </mesh>
+      {drag.snapTarget ? (
+        <mesh
+          position={[drag.snapTarget.pos.x, drag.snapTarget.pos.y + 0.15, drag.snapTarget.pos.z]}
+          rotation={[-Math.PI / 2, 0, 0]}
+        >
+          <ringGeometry args={[1.4, 2.2, 24]} />
+          <meshBasicMaterial color="#3b82f6" side={THREE.DoubleSide} />
+        </mesh>
+      ) : drag.blockedTarget ? (
+        <mesh
+          position={[
+            drag.blockedTarget.pos.x,
+            drag.blockedTarget.pos.y + 0.15,
+            drag.blockedTarget.pos.z,
+          ]}
+          rotation={[-Math.PI / 2, 0, 0]}
+        >
+          <ringGeometry args={[1.4, 2.2, 24]} />
+          <meshBasicMaterial color="#ef4444" side={THREE.DoubleSide} />
+        </mesh>
+      ) : (
+        <mesh position={[endPos.x, endPos.y, endPos.z]}>
+          <sphereGeometry args={[1.0, 12, 12]} />
+          <meshStandardMaterial color={drag.color} />
+        </mesh>
+      )}
+    </group>
   );
 }
 
 function Instance3D({
   instance,
-  showKeyPinLabels,
+  isLight,
+  onEntityPointerDown,
   onStartDrag,
+  onOpenContextMenu,
 }: {
   instance: ComponentInstance;
-  showKeyPinLabels: boolean;
+  isLight: boolean;
+  onEntityPointerDown: () => void;
   onStartDrag: (instanceId: string, hitPoint: THREE.Vector3) => void;
+  onOpenContextMenu: (menu: PartContextMenuState) => void;
 }) {
   const library = useCircuitStore((s) => s.library);
   const assets = useCircuitStore((s) => s.assets);
@@ -167,6 +513,7 @@ function Instance3D({
   const [hoveredPinId, setHoveredPinId] = useState<string | null>(null);
 
   const def = library[instance.componentId];
+  const callouts = useMemo(() => (def ? computePinCallouts(def) : []), [def]);
   if (!def) return null;
 
   const isSelected = selectedInstanceId === instance.id;
@@ -174,8 +521,19 @@ function Instance3D({
   const sim = simulationActive ? simulationResult?.components[instance.id] : undefined;
   const isSwitch =
     def.model3D.builtinType === 'switch' || def.id === 'builtin-switch';
-  const isArduino =
-    def.model3D.builtinType === 'arduino-uno' || def.id === 'builtin-arduino-uno';
+
+  const halfW = def.dimensions.width / 2 + 1.4;
+  const halfD = def.dimensions.depth / 2 + 1.4;
+  const outlinePts: Array<[number, number, number]> = [
+    [-halfW, 0.25, -halfD],
+    [halfW, 0.25, -halfD],
+    [halfW, 0.25, halfD],
+    [-halfW, 0.25, halfD],
+    [-halfW, 0.25, -halfD],
+  ];
+
+  // Height for 3D pin callout labels: slightly above workbench (or header top for tall boards)
+  const labelY = 0.35;
 
   return (
     <group
@@ -184,8 +542,23 @@ function Instance3D({
       onPointerDown={(e: ThreeEvent<PointerEvent>) => {
         e.stopPropagation();
         if (e.button !== 0) return;
+        onEntityPointerDown();
         selectInstance(instance.id);
         onStartDrag(instance.id, e.point.clone());
+      }}
+      onClick={(e: ThreeEvent<MouseEvent>) => {
+        e.stopPropagation();
+      }}
+      onContextMenu={(e: ThreeEvent<MouseEvent>) => {
+        e.stopPropagation();
+        e.nativeEvent.preventDefault();
+        onEntityPointerDown();
+        selectInstance(instance.id);
+        onOpenContextMenu({
+          instanceId: instance.id,
+          clientX: e.nativeEvent.clientX,
+          clientY: e.nativeEvent.clientY,
+        });
       }}
       onDoubleClick={(e: ThreeEvent<MouseEvent>) => {
         if (!isSwitch) return;
@@ -209,28 +582,20 @@ function Instance3D({
         <CustomMesh3D model3D={def.model3D} asset={asset} />
       )}
 
-      {/* Selection or limit-exceeded outline ring on workbench plane */}
+      {/* Crisp CAD rectangular selection / limit outline on workbench plane */}
       {(isSelected || sim?.limitExceeded) && (
-        <mesh position={[0, 0.2, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <ringGeometry
-            args={[
-              Math.max(def.dimensions.width, def.dimensions.depth) * 0.54,
-              Math.max(def.dimensions.width, def.dimensions.depth) * 0.54 + 1.4,
-              36,
-            ]}
-          />
-          <meshBasicMaterial
-            color={sim?.limitExceeded ? '#ef4444' : '#38bdf8'}
-            side={THREE.DoubleSide}
-          />
-        </mesh>
+        <Line
+          points={outlinePts}
+          color={sim?.limitExceeded ? '#dc2626' : '#3b82f6'}
+          lineWidth={1.8}
+        />
       )}
 
-      {/* Floating component label (+ live DC readout when simulating) */}
+      {/* Floating component designator (+ live DC readout when simulating) */}
       <Html
-        position={[0, def.dimensions.height + 5.5, 0]}
+        position={[0, def.dimensions.height + 3.2, 0]}
         center
-        distanceFactor={175}
+        distanceFactor={165}
         style={{ pointerEvents: 'none' }}
       >
         <div
@@ -241,62 +606,48 @@ function Instance3D({
         </div>
       </Html>
 
-      {/* Interactive 3D Pin Spheres + Key Pin Labels */}
-      {def.pins.map((pin) => {
+      {/* Every Pin: interactive 3D pin pad + always-visible non-overlapping 3D callout */}
+      {callouts.map((callout) => {
+        const { pin } = callout;
         const isPending =
           pendingWireStart?.instanceId === instance.id &&
           pendingWireStart?.pinId === pin.id;
         const isHovered = hoveredPinId === pin.id;
-        const isKeyPin = isArduino && showKeyPinLabels && KEY_ARDUINO_PIN_IDS.has(pin.id);
 
         return (
-          <group
-            key={pin.id}
-            position={[pin.position3D.x, pin.position3D.y, pin.position3D.z]}
-          >
-            <mesh
-              onPointerDown={(e) => {
-                e.stopPropagation();
-                handlePinClick({ instanceId: instance.id, pinId: pin.id });
-              }}
-              onPointerOver={(e) => {
-                e.stopPropagation();
-                setHoveredPinId(pin.id);
-              }}
-              onPointerOut={() => setHoveredPinId(null)}
-            >
-              <sphereGeometry args={[isPending || isHovered ? 1.85 : 1.15, 14, 14]} />
-              <meshStandardMaterial
-                color={isPending ? '#ffffff' : PIN_COLORS[pin.type] ?? '#f59e0b'}
-                emissive={isPending || isHovered ? '#38bdf8' : '#000000'}
-                emissiveIntensity={0.65}
-                roughness={0.3}
-                metalness={0.2}
-              />
-            </mesh>
-
-            {isKeyPin && !isHovered && (
-              <Html
-                position={[
-                  pin.id === 'd8' ? 1.5 : pin.id === 'd9' ? -1.5 : 0,
-                  pin.id === 'd8' ? 4.4 : 2.6,
-                  pin.position3D.z < 0 ? -2.2 : 2.2,
-                ]}
-                center
-                distanceFactor={155}
-                style={{ pointerEvents: 'none' }}
+          <group key={pin.id}>
+            <PinCallout3D
+              callout={callout}
+              labelY={labelY}
+              isLight={isLight}
+              highlighted={isPending || isHovered}
+            />
+            <group position={[pin.position3D.x, pin.position3D.y, pin.position3D.z]}>
+              <mesh
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onEntityPointerDown();
+                  handlePinClick({ instanceId: instance.id, pinId: pin.id });
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                }}
+                onPointerOver={(e) => {
+                  e.stopPropagation();
+                  setHoveredPinId(pin.id);
+                }}
+                onPointerOut={() => setHoveredPinId(null)}
               >
-                <div className="pin-key-badge-3d">{pin.name}</div>
-              </Html>
-            )}
-
-            {isHovered && (
-              <Html position={[0, 3.8, 0]} center style={{ pointerEvents: 'none' }}>
-                <div className="pin-tooltip-3d">
-                  {instance.label}.{pin.name}
-                </div>
-              </Html>
-            )}
+                <sphereGeometry args={[isPending || isHovered ? 1.15 : 0.72, 12, 12]} />
+                <meshStandardMaterial
+                  color={isPending ? '#3b82f6' : PIN_COLORS[pin.type] ?? '#a1a1aa'}
+                  emissive={isPending || isHovered ? '#2563eb' : '#000000'}
+                  emissiveIntensity={isPending || isHovered ? 0.45 : 0}
+                  roughness={0.35}
+                  metalness={0.18}
+                />
+              </mesh>
+            </group>
           </group>
         );
       })}
@@ -316,23 +667,25 @@ function CameraAutoFitter({
   const { camera } = useThree();
   const circuit = useCircuitStore((s) => s.circuit);
   const library = useCircuitStore((s) => s.library);
+  const fitViewNonce = useCircuitStore((s) => s.fitViewNonce);
 
   const fitCamera = useCallback(() => {
     const bounds = getCircuitBounds2D(circuit.instances, library);
+    const pad = 22;
     const cx = (bounds.minX + bounds.maxX) / 2;
     const cz = (bounds.minY + bounds.maxY) / 2;
-    const spanX = Math.max(85, bounds.maxX - bounds.minX);
-    const spanZ = Math.max(70, bounds.maxY - bounds.minY);
-    const radius = Math.hypot(spanX, spanZ) * 0.56;
+    const spanX = Math.max(85, bounds.maxX - bounds.minX + pad * 2);
+    const spanZ = Math.max(70, bounds.maxY - bounds.minY + pad * 2);
+    const radius = Math.hypot(spanX, spanZ) * 0.54;
 
     const persp = camera as THREE.PerspectiveCamera;
     const fovRad = ((persp.fov || 40) * Math.PI) / 180;
-    const dist = Math.max(95, Math.min(340, (radius / Math.tan(fovRad / 2)) * 1.05));
+    const dist = Math.max(95, Math.min(360, (radius / Math.tan(fovRad / 2)) * 1.04));
 
     if (preset === 'top') {
-      camera.position.set(cx, dist * 1.08, cz + 6);
+      camera.position.set(cx, dist * 1.08, cz + 4);
     } else {
-      camera.position.set(cx + dist * 0.16, dist * 0.72, cz + dist * 0.84);
+      camera.position.set(cx + dist * 0.14, dist * 0.76, cz + dist * 0.8);
     }
     camera.lookAt(cx, 3, cz);
     camera.updateProjectionMatrix();
@@ -343,17 +696,12 @@ function CameraAutoFitter({
     }
   }, [camera, circuit.instances, controlsRef, library, preset]);
 
-  const circuitSignature = useMemo(
-    () => circuit.instances.map((i) => i.id).join(','),
-    [circuit.instances]
-  );
-
   useEffect(() => {
     const id = window.requestAnimationFrame(() => {
       fitCamera();
     });
     return () => window.cancelAnimationFrame(id);
-  }, [circuitSignature, fitTrigger, preset, fitCamera]);
+  }, [fitViewNonce, fitTrigger, preset, fitCamera]);
 
   return null;
 }
@@ -361,11 +709,15 @@ function CameraAutoFitter({
 function Scene3D({
   fitTrigger,
   preset,
-  showKeyPinLabels,
+  onOpenContextMenu,
+  onCloseContextMenu,
+  onCursorChange,
 }: {
   fitTrigger: number;
   preset: CameraPreset;
-  showKeyPinLabels: boolean;
+  onOpenContextMenu: (menu: PartContextMenuState) => void;
+  onCloseContextMenu: () => void;
+  onCursorChange: (cursor: '' | 'grab' | 'grabbing') => void;
 }) {
   const circuit = useCircuitStore((s) => s.circuit);
   const library = useCircuitStore((s) => s.library);
@@ -380,26 +732,136 @@ function Scene3D({
   const moveInstance = useCircuitStore((s) => s.moveInstance);
   const beginTransaction = useCircuitStore((s) => s.beginTransaction);
   const commitTransaction = useCircuitStore((s) => s.commitTransaction);
+  const reconnectWireEnd = useCircuitStore((s) => s.reconnectWireEnd);
+  const setStatus = useCircuitStore((s) => s.setStatus);
 
   const controlsRef = useRef<OrbitControlsImpl | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [wireDrag, setWireDrag] = useState<WireEndDrag3D | null>(null);
+  const wireDragRef = useRef<WireEndDrag3D | null>(null);
+  const [hoveredWireCount, setHoveredWireCount] = useState(0);
   const dragOffsetRef = useRef<{ dx: number; dz: number }>({ dx: 0, dz: 0 });
+  const entityClickedRef = useRef(false);
 
-  // Share the 2D obstacle-avoiding routes so 3D jumper wires run neatly around components
+  const markEntityPointerDown = useCallback(() => {
+    entityClickedRef.current = true;
+    onCloseContextMenu();
+  }, [onCloseContextMenu]);
+
   const routedWires = useMemo(
     () => routeCircuitWires(circuit.instances, circuit.wires, library),
     [circuit.instances, circuit.wires, library]
   );
 
+  // Sync canvas cursor for wire hover (grab) and active wire drag (grabbing)
   useEffect(() => {
-    if (!draggingId) return;
+    if (wireDrag?.active) {
+      onCursorChange('grabbing');
+    } else if (hoveredWireCount > 0) {
+      onCursorChange('grab');
+    } else {
+      onCursorChange('');
+    }
+    return () => {
+      onCursorChange('');
+    };
+  }, [onCursorChange, wireDrag?.active, hoveredWireCount]);
+
+  const handleWireHoverChange = useCallback((hovered: boolean) => {
+    setHoveredWireCount((c) => Math.max(0, c + (hovered ? 1 : -1)));
+  }, []);
+
+  const findSnapCandidate3D = useCallback(
+    (
+      wireId: string,
+      end: 'from' | 'to',
+      point: Vec3
+    ): {
+      snapTarget: { pinRef: PinRef; pos: Vec3 } | null;
+      blockedTarget: { pinRef: PinRef; pos: Vec3; message: string } | null;
+    } => {
+      let bestValid: { pinRef: PinRef; pos: Vec3; dist: number } | null = null;
+      let bestBlocked: {
+        pinRef: PinRef;
+        pos: Vec3;
+        dist: number;
+        message: string;
+      } | null = null;
+
+      for (const inst of circuit.instances) {
+        const def = library[inst.componentId];
+        if (!def) continue;
+        for (const pin of def.pins) {
+          const pos = getPinWorld3D(inst, pin);
+          // Compare primarily in ground plane (x, z) so ground-plane raycast snaps cleanly to elevated pins
+          const dist = Math.hypot(pos.x - point.x, pos.z - point.z);
+          if (dist > WIRE_SNAP_THRESHOLD_3D) continue;
+          const pinRef: PinRef = { instanceId: inst.id, pinId: pin.id };
+          const check = validateReconnectWireEnd(wireId, end, pinRef, circuit, library);
+          if (check.ok) {
+            if (!bestValid || dist < bestValid.dist) {
+              bestValid = { pinRef, pos, dist };
+            }
+          } else {
+            if (!bestBlocked || dist < bestBlocked.dist) {
+              bestBlocked = { pinRef, pos, dist, message: check.message };
+            }
+          }
+        }
+      }
+
+      if (bestValid) {
+        return {
+          snapTarget: { pinRef: bestValid.pinRef, pos: bestValid.pos },
+          blockedTarget: null,
+        };
+      }
+      if (bestBlocked) {
+        return {
+          snapTarget: null,
+          blockedTarget: {
+            pinRef: bestBlocked.pinRef,
+            pos: bestBlocked.pos,
+            message: bestBlocked.message,
+          },
+        };
+      }
+      return { snapTarget: null, blockedTarget: null };
+    },
+    [circuit, library]
+  );
+
+  const finishWireDrag = useCallback(() => {
+    const wd = wireDragRef.current;
+    if (!wd) return;
+    if (wd.active) {
+      if (wd.snapTarget && !samePinRef(wd.snapTarget.pinRef, wd.originalPin)) {
+        reconnectWireEnd(wd.wireId, wd.end, wd.snapTarget.pinRef);
+      } else if (
+        wd.blockedTarget &&
+        !samePinRef(wd.blockedTarget.pinRef, wd.originalPin)
+      ) {
+        setStatus({ type: 'warning', text: wd.blockedTarget.message });
+      }
+    }
+    wireDragRef.current = null;
+    setWireDrag(null);
+  }, [reconnectWireEnd, setStatus]);
+
+  useEffect(() => {
+    if (!draggingId && !wireDrag) return;
     function onWindowPointerUp() {
-      commitTransaction();
-      setDraggingId(null);
+      if (draggingId) {
+        commitTransaction();
+        setDraggingId(null);
+      }
+      if (wireDragRef.current) {
+        finishWireDrag();
+      }
     }
     window.addEventListener('pointerup', onWindowPointerUp);
     return () => window.removeEventListener('pointerup', onWindowPointerUp);
-  }, [draggingId, commitTransaction]);
+  }, [draggingId, wireDrag, commitTransaction, finishWireDrag]);
 
   function handleStartDrag(instanceId: string, hitPoint: THREE.Vector3) {
     const inst = circuit.instances.find((i) => i.id === instanceId);
@@ -412,24 +874,75 @@ function Scene3D({
     setDraggingId(instanceId);
   }
 
+  function handleStartWireDrag(
+    wireId: string,
+    hitPoint: THREE.Vector3,
+    clientX: number,
+    clientY: number
+  ) {
+    const wire = circuit.wires.find((w) => w.id === wireId);
+    if (!wire) return;
+    const fromInst = circuit.instances.find((i) => i.id === wire.from.instanceId);
+    const toInst = circuit.instances.find((i) => i.id === wire.to.instanceId);
+    const fromPin = fromInst
+      ? findPin(library[fromInst.componentId], wire.from.pinId)
+      : undefined;
+    const toPin = toInst
+      ? findPin(library[toInst.componentId], wire.to.pinId)
+      : undefined;
+    if (!fromInst || !toInst || !fromPin || !toPin) return;
+
+    const fromWorld = getPinWorld3D(fromInst, fromPin);
+    const toWorld = getPinWorld3D(toInst, toPin);
+    const dFrom = Math.hypot(
+      hitPoint.x - fromWorld.x,
+      hitPoint.y - fromWorld.y,
+      hitPoint.z - fromWorld.z
+    );
+    const dTo = Math.hypot(
+      hitPoint.x - toWorld.x,
+      hitPoint.y - toWorld.y,
+      hitPoint.z - toWorld.z
+    );
+
+    const end: 'from' | 'to' = dFrom <= dTo ? 'from' : 'to';
+    const fixedPos = end === 'from' ? toWorld : fromWorld;
+    const originalPin = end === 'from' ? wire.from : wire.to;
+
+    const nextDrag: WireEndDrag3D = {
+      wireId: wire.id,
+      end,
+      fixedPos,
+      originalPin,
+      color: wire.color,
+      startClient: { x: clientX, y: clientY },
+      currentPoint: { x: hitPoint.x, y: Math.max(2, hitPoint.y), z: hitPoint.z },
+      active: false,
+      snapTarget: null,
+      blockedTarget: null,
+    };
+    wireDragRef.current = nextDrag;
+    setWireDrag(nextDrag);
+  }
+
   const isLight = theme === 'light';
-  const bgHex = isLight ? '#eef2f6' : '#0a0f1c';
-  const floorHex = isLight ? '#e2e8f0' : '#0f172a';
-  const cellHex = isLight ? '#cbd5e1' : '#1b273c';
-  const sectionHex = isLight ? '#94a3b8' : '#2d3f5e';
+  const bgHex = isLight ? '#eff0f2' : '#1b1d20';
+  const floorHex = isLight ? '#e8eaed' : '#1e2024';
+  const cellHex = isLight ? '#d4d7dd' : '#272a30';
+  const sectionHex = isLight ? '#b4b9c2' : '#343840';
 
   return (
     <>
       <color attach="background" args={[bgHex]} />
 
-      {/* Studio 3-point lighting for clear PCB, metal, and LED readability */}
+      {/* Neutral CAD studio lighting */}
       <hemisphereLight
-        args={[isLight ? '#ffffff' : '#dbeafe', isLight ? '#cbd5e1' : '#0f172a', isLight ? 1.15 : 0.9]}
+        args={[isLight ? '#ffffff' : '#e5e7eb', isLight ? '#d4d4d8' : '#18181b', isLight ? 1.1 : 0.92]}
       />
       <directionalLight
-        position={[75, 130, 85]}
-        intensity={isLight ? 1.35 : 1.45}
-        color="#fff8ee"
+        position={[70, 130, 80]}
+        intensity={isLight ? 1.3 : 1.35}
+        color="#ffffff"
         castShadow
         shadow-mapSize={[2048, 2048]}
         shadow-camera-left={-150}
@@ -441,9 +954,9 @@ function Scene3D({
         shadow-bias={-0.0004}
       />
       <directionalLight
-        position={[-85, 75, -75]}
-        intensity={isLight ? 0.55 : 0.65}
-        color="#bae6fd"
+        position={[-80, 70, -70]}
+        intensity={isLight ? 0.45 : 0.52}
+        color="#e4e4e7"
       />
 
       <CameraAutoFitter
@@ -455,56 +968,96 @@ function Scene3D({
       <OrbitControls
         ref={controlsRef}
         makeDefault
-        enabled={draggingId === null}
+        enabled={draggingId === null && wireDrag === null}
         enableDamping
         dampingFactor={0.08}
         maxPolarAngle={Math.PI / 2 - 0.04}
-        minDistance={30}
+        minDistance={25}
         maxDistance={460}
       />
 
-      {/* Workbench Ground Plane for shadows and raycast dragging */}
+      {/* Workbench Ground Plane for shadows, raycast dragging, and empty-space deselection */}
       <mesh
         rotation={[-Math.PI / 2, 0, 0]}
         position={[0, -0.05, 0]}
         receiveShadow
+        onPointerDown={() => {
+          entityClickedRef.current = false;
+          onCloseContextMenu();
+        }}
         onPointerMove={(e) => {
-          if (!draggingId) return;
-          e.stopPropagation();
-          moveInstance(
-            draggingId,
-            {
-              x: e.point.x - dragOffsetRef.current.dx,
-              y: e.point.z - dragOffsetRef.current.dz,
-            },
-            true,
-            false
-          );
+          if (draggingId) {
+            e.stopPropagation();
+            moveInstance(
+              draggingId,
+              {
+                x: e.point.x - dragOffsetRef.current.dx,
+                y: e.point.z - dragOffsetRef.current.dz,
+              },
+              true,
+              false
+            );
+            return;
+          }
+          if (wireDragRef.current) {
+            e.stopPropagation();
+            const wd = wireDragRef.current;
+            const movedPx = Math.hypot(
+              e.nativeEvent.clientX - wd.startClient.x,
+              e.nativeEvent.clientY - wd.startClient.y
+            );
+            const isActive = wd.active || movedPx >= WIRE_DRAG_START_PX_3D;
+            if (!isActive) return;
+
+            const pt: Vec3 = { x: e.point.x, y: 2.5, z: e.point.z };
+            const { snapTarget, blockedTarget } = findSnapCandidate3D(
+              wd.wireId,
+              wd.end,
+              pt
+            );
+            const updated: WireEndDrag3D = {
+              ...wd,
+              active: true,
+              currentPoint: pt,
+              snapTarget,
+              blockedTarget,
+            };
+            wireDragRef.current = updated;
+            setWireDrag(updated);
+          }
         }}
         onPointerUp={() => {
           if (draggingId) {
             commitTransaction();
             setDraggingId(null);
           }
+          if (wireDragRef.current) {
+            finishWireDrag();
+          }
         }}
         onClick={(e) => {
           e.stopPropagation();
+          if (entityClickedRef.current) {
+            entityClickedRef.current = false;
+            return;
+          }
+          if (e.delta > 4) return;
           selectInstance(null);
           selectWire(null);
         }}
       >
         <planeGeometry args={[1200, 1200]} />
-        <meshStandardMaterial color={floorHex} roughness={0.92} metalness={0.04} />
+        <meshStandardMaterial color={floorHex} roughness={0.94} metalness={0.02} />
       </mesh>
 
       <Grid
         position={[0, 0.01, 0]}
         args={[400, 400]}
         cellSize={5}
-        cellThickness={0.5}
+        cellThickness={0.45}
         cellColor={cellHex}
         sectionSize={25}
-        sectionThickness={0.9}
+        sectionThickness={0.85}
         sectionColor={sectionHex}
         fadeDistance={360}
         infiniteGrid
@@ -515,12 +1068,14 @@ function Scene3D({
         <Instance3D
           key={inst.id}
           instance={inst}
-          showKeyPinLabels={showKeyPinLabels}
+          isLight={isLight}
+          onEntityPointerDown={markEntityPointerDown}
           onStartDrag={handleStartDrag}
+          onOpenContextMenu={onOpenContextMenu}
         />
       ))}
 
-      {/* Low, neatly routed 3D jumper wires */}
+      {/* Routed 3D jumper wires */}
       {circuit.wires.map((wire, idx) => {
         const fromInst = circuit.instances.find((i) => i.id === wire.from.instanceId);
         const toInst = circuit.instances.find((i) => i.id === wire.to.instanceId);
@@ -530,21 +1085,32 @@ function Scene3D({
         if (!fromPin || !toPin) return null;
 
         const wireSim = simulationActive ? simulationResult?.wires[wire.id] : undefined;
+        const isBeingDragged = Boolean(wireDrag?.active && wireDrag.wireId === wire.id);
 
         return (
           <Wire3D
             key={wire.id}
+            wireId={wire.id}
+            wireLabel={getWireDisplayLabel(wire, idx)}
             from={getPinWorld3D(fromInst, fromPin)}
             to={getPinWorld3D(toInst, toPin)}
             routedPoints2D={routedWires[wire.id]?.points}
             wireIndex={idx}
             color={wire.color}
+            isLight={isLight}
             selected={selectedWireId === wire.id}
             energized={Boolean(wireSim?.energized)}
+            dimmed={isBeingDragged}
+            onEntityPointerDown={markEntityPointerDown}
             onSelect={() => selectWire(wire.id)}
+            onWireHoverChange={handleWireHoverChange}
+            onStartWireDrag={handleStartWireDrag}
           />
         );
       })}
+
+      {/* Active 3D wire-end drag preview */}
+      {wireDrag?.active && <WireDragPreview3D drag={wireDrag} />}
     </>
   );
 }
@@ -552,23 +1118,18 @@ function Scene3D({
 export function Editor3D() {
   const [fitTrigger, setFitTrigger] = useState(0);
   const [preset, setPreset] = useState<CameraPreset>('fit');
-  const [showKeyPinLabels, setShowKeyPinLabels] = useState(true);
+  const [contextMenu, setContextMenu] = useState<PartContextMenuState | null>(null);
+  const [canvasCursor, setCanvasCursor] = useState<'' | 'grab' | 'grabbing'>('');
+  const closeContextMenu = useCallback(() => setContextMenu(null), []);
 
   return (
     <div className="editor-pane">
       <div className="pane-header">
         <div className="pane-header-left">
-          <span className="pane-badge badge-3d">3D</span>
-          <span className="pane-title">Workbench</span>
+          <span className="pane-badge">3D</span>
+          <span className="pane-title">Viewport</span>
         </div>
         <div className="pane-controls">
-          <button
-            className={`pane-tool-btn ${showKeyPinLabels ? 'active' : ''}`}
-            onClick={() => setShowKeyPinLabels((v) => !v)}
-            title="Toggle key pin labels"
-          >
-            Pins
-          </button>
           <button
             className={`pane-tool-btn ${preset === 'top' ? 'active' : ''}`}
             onClick={() => {
@@ -591,19 +1152,28 @@ export function Editor3D() {
           </button>
         </div>
       </div>
-      <div className="editor-3d-canvas">
+      <div
+        className="editor-3d-canvas"
+        style={canvasCursor ? { cursor: canvasCursor } : undefined}
+        onContextMenu={(e) => e.preventDefault()}
+      >
         <Canvas
           shadows="percentage"
           dpr={[1, 2]}
-          camera={{ position: [20, 115, 130], fov: 40, near: 1, far: 1500 }}
+          camera={{ position: [15, 110, 120], fov: 40, near: 1, far: 1500 }}
         >
           <Scene3D
             fitTrigger={fitTrigger}
             preset={preset}
-            showKeyPinLabels={showKeyPinLabels}
+            onOpenContextMenu={setContextMenu}
+            onCloseContextMenu={closeContextMenu}
+            onCursorChange={setCanvasCursor}
           />
         </Canvas>
       </div>
+      {contextMenu && (
+        <PartContextMenu menu={contextMenu} onClose={closeContextMenu} />
+      )}
     </div>
   );
 }

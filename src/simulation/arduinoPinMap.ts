@@ -12,6 +12,8 @@ export interface ArduinoPinMapping {
  * Mapping between Circuit Studio Arduino Uno pin IDs and ATmega328P GPIO ports.
  */
 export const ARDUINO_UNO_PIN_MAP: ArduinoPinMapping[] = [
+  { pinId: 'd0', label: 'D0/RX', port: 'D', bit: 0, pwmCapable: false },
+  { pinId: 'd1', label: 'D1/TX', port: 'D', bit: 1, pwmCapable: false },
   { pinId: 'd2', label: 'D2', port: 'D', bit: 2, pwmCapable: false },
   { pinId: 'd3', label: 'D3~', port: 'D', bit: 3, pwmCapable: true },
   { pinId: 'd4', label: 'D4', port: 'D', bit: 4, pwmCapable: false },
@@ -27,6 +29,9 @@ export const ARDUINO_UNO_PIN_MAP: ArduinoPinMapping[] = [
   { pinId: 'a0', label: 'A0', port: 'C', bit: 0, pwmCapable: false },
   { pinId: 'a1', label: 'A1', port: 'C', bit: 1, pwmCapable: false },
   { pinId: 'a2', label: 'A2', port: 'C', bit: 2, pwmCapable: false },
+  { pinId: 'a3', label: 'A3', port: 'C', bit: 3, pwmCapable: false },
+  { pinId: 'a4', label: 'A4', port: 'C', bit: 4, pwmCapable: false },
+  { pinId: 'a5', label: 'A5', port: 'C', bit: 5, pwmCapable: false },
 ];
 
 export const ARDUINO_PIN_BY_ID: Record<string, ArduinoPinMapping> = Object.fromEntries(

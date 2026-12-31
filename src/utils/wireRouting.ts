@@ -18,6 +18,45 @@ export interface RoutedWire {
   wireId: string;
   points: Vec2[];
   svgPath: string;
+  labelPos: Vec2;
+}
+
+/**
+ * Returns the arc-length midpoint of a polyline (used for placing W1/W2 badges).
+ */
+export function getPolylineMidpoint(points: Vec2[]): Vec2 {
+  if (points.length === 0) return { x: 0, y: 0 };
+  if (points.length === 1) return { ...points[0] };
+
+  let totalLen = 0;
+  const segLens: number[] = [];
+  for (let i = 0; i < points.length - 1; i++) {
+    const len = Math.hypot(points[i + 1].x - points[i].x, points[i + 1].y - points[i].y);
+    segLens.push(len);
+    totalLen += len;
+  }
+
+  if (totalLen < 0.001) {
+    return {
+      x: (points[0].x + points[points.length - 1].x) / 2,
+      y: (points[0].y + points[points.length - 1].y) / 2,
+    };
+  }
+
+  const target = totalLen * 0.5;
+  let acc = 0;
+  for (let i = 0; i < segLens.length; i++) {
+    const len = segLens[i];
+    if (acc + len >= target && len > 0.0001) {
+      const t = (target - acc) / len;
+      return {
+        x: points[i].x + (points[i + 1].x - points[i].x) * t,
+        y: points[i].y + (points[i + 1].y - points[i].y) * t,
+      };
+    }
+    acc += len;
+  }
+  return { ...points[Math.floor(points.length / 2)] };
 }
 
 const GRID_STEP = 2.5;
@@ -461,6 +500,7 @@ export function routeCircuitWires(
       wireId: wire.id,
       points: simplified,
       svgPath: pointsToRoundedSvgPath(simplified, 1.5),
+      labelPos: getPolylineMidpoint(simplified),
     };
   }
 

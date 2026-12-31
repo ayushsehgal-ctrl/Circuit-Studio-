@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { DEFAULT_BLINK_SKETCH } from '../data/arduinoExamples';
 import { BUILTIN_COMPONENTS } from '../data/builtinComponents';
 import type { ArduinoPinSnapshot } from '../simulation/arduinoPinMap';
 import { STAGE3_DEMO_HEX } from '../simulation/avrSampleHex';
@@ -23,10 +24,16 @@ import type {
 } from '../types/circuit';
 import { normalizeAngle, snapToGrid } from '../utils/geometry';
 import {
+  allocateNextWireLabel,
   auditCircuitWiring,
+  ensureCircuitWireLabels,
   formatPinEndpoint,
   formatWireEndpoints,
+  getWireDisplayLabel,
+  samePinRef,
+  validateInsertInWire,
   validateNewWire,
+  validateReconnectWireEnd,
 } from '../utils/wiringRules';
 
 const MAX_HISTORY = 100;
@@ -100,7 +107,10 @@ export interface CircuitStudioState {
   theme: UiTheme;
   libraryOpen: boolean;
   inspectorOpen: boolean;
+  serialOpen: boolean;
   splitRatio: number;
+  fitViewNonce: number;
+  arduinoIdeInstanceId: string | null;
 
   // Project actions
   setProjectName: (name: string) => void;
@@ -114,7 +124,20 @@ export interface CircuitStudioState {
   toggleLibrary: () => void;
   setInspectorOpen: (open: boolean) => void;
   toggleInspector: () => void;
+  setSerialOpen: (open: boolean) => void;
+  toggleSerial: () => void;
   setSplitRatio: (ratio: number) => void;
+  triggerFitView: () => void;
+  openArduinoIde: (instanceId: string) => void;
+  closeArduinoIde: () => void;
+  updateArduinoSketch: (
+    instanceId: string,
+    patch: {
+      sketchCode?: string;
+      sketchFileName?: string;
+      boardFqbn?: string;
+    }
+  ) => void;
 
   // Simulation actions
   startSimulation: () => void;
@@ -174,6 +197,13 @@ export interface CircuitStudioState {
   handlePinClick: (pinRef: PinRef) => void;
   addWire: (from: PinRef, to: PinRef, color?: string) => Wire | null;
   deleteWire: (wireId: string) => void;
+  reconnectWireEnd: (wireId: string, end: 'from' | 'to', newPin: PinRef) => boolean;
+  insertPartInWire: (
+    instanceId: string,
+    wireId: string,
+    reversed?: boolean
+  ) => { firstWire: Wire; secondWire: Wire } | null;
+  swapPartWireDirection: (instanceId: string) => boolean;
   cancelPendingWire: () => void;
 
   // Save/Load
@@ -206,143 +236,41 @@ function makeStarterCircuit(): CircuitData {
         id: 'inst-uno-1',
         componentId: 'builtin-arduino-uno',
         label: 'U1',
-        position: { x: -45, y: 0, z: 0 },
+        position: { x: -20, y: 0, z: 0 },
         rotationDeg: 0,
         properties: {
           firmwareHex: STAGE3_DEMO_HEX,
           firmwareFileName: 'stage3_demo.ino.hex',
+          sketchCode: DEFAULT_BLINK_SKETCH,
+          sketchFileName: 'Blink.ino',
+          boardFqbn: 'arduino:avr:uno',
         },
-      },
-      // Blink LED on D13
-      {
-        id: 'inst-res-1',
-        componentId: 'builtin-resistor',
-        label: 'R1',
-        position: { x: 20, y: -35, z: 0 },
-        rotationDeg: 0,
-        properties: { resistanceOhm: 220 },
       },
       {
         id: 'inst-led-1',
         componentId: 'builtin-led',
         label: 'D1',
-        position: { x: 55, y: -35, z: 0 },
+        position: { x: 52, y: 0, z: 0 },
         rotationDeg: 0,
-      },
-      // PWM LED on D9~
-      {
-        id: 'inst-res-2',
-        componentId: 'builtin-resistor',
-        label: 'R2',
-        position: { x: 20, y: -10, z: 0 },
-        rotationDeg: 0,
-        properties: { resistanceOhm: 220 },
-      },
-      {
-        id: 'inst-led-2',
-        componentId: 'builtin-led',
-        label: 'D2',
-        position: { x: 55, y: -10, z: 0 },
-        rotationDeg: 0,
-      },
-      // Switch-controlled LED on D8
-      {
-        id: 'inst-res-3',
-        componentId: 'builtin-resistor',
-        label: 'R3',
-        position: { x: 20, y: 15, z: 0 },
-        rotationDeg: 0,
-        properties: { resistanceOhm: 220 },
-      },
-      {
-        id: 'inst-led-3',
-        componentId: 'builtin-led',
-        label: 'D3',
-        position: { x: 55, y: 15, z: 0 },
-        rotationDeg: 0,
-      },
-      // Input switch on D2 -> GND (active-LOW with INPUT_PULLUP)
-      {
-        id: 'inst-sw-1',
-        componentId: 'builtin-switch',
-        label: 'SW1',
-        position: { x: 35, y: 42.5, z: 0 },
-        rotationDeg: 0,
-        properties: { closed: false },
       },
     ],
     wires: [
-      // D13 -> R1 -> D1 -> GND (500ms Blink)
       {
         id: 'wire-1',
+        label: 'W1',
         from: { instanceId: 'inst-uno-1', pinId: 'd13' },
-        to: { instanceId: 'inst-res-1', pinId: 'p1' },
-        color: '#f59e0b',
+        to: { instanceId: 'inst-led-1', pinId: 'anode' },
+        color: '#2563eb',
       },
       {
         id: 'wire-2',
-        from: { instanceId: 'inst-res-1', pinId: 'p2' },
-        to: { instanceId: 'inst-led-1', pinId: 'anode' },
-        color: '#f59e0b',
-      },
-      {
-        id: 'wire-3',
+        label: 'W2',
         from: { instanceId: 'inst-led-1', pinId: 'cathode' },
-        to: { instanceId: 'inst-led-2', pinId: 'cathode' },
-        color: '#64748b',
-      },
-      // D9~ -> R2 -> D2 -> GND bus (PWM Dimming)
-      {
-        id: 'wire-4',
-        from: { instanceId: 'inst-uno-1', pinId: 'd9' },
-        to: { instanceId: 'inst-res-2', pinId: 'p1' },
-        color: '#10b981',
-      },
-      {
-        id: 'wire-5',
-        from: { instanceId: 'inst-res-2', pinId: 'p2' },
-        to: { instanceId: 'inst-led-2', pinId: 'anode' },
-        color: '#10b981',
-      },
-      {
-        id: 'wire-6',
-        from: { instanceId: 'inst-led-2', pinId: 'cathode' },
-        to: { instanceId: 'inst-led-3', pinId: 'cathode' },
-        color: '#64748b',
-      },
-      // D8 -> R3 -> D3 -> GND bus (Switch Output LED)
-      {
-        id: 'wire-7',
-        from: { instanceId: 'inst-uno-1', pinId: 'd8' },
-        to: { instanceId: 'inst-res-3', pinId: 'p1' },
-        color: '#38bdf8',
-      },
-      {
-        id: 'wire-8',
-        from: { instanceId: 'inst-res-3', pinId: 'p2' },
-        to: { instanceId: 'inst-led-3', pinId: 'anode' },
-        color: '#38bdf8',
-      },
-      {
-        id: 'wire-9',
-        from: { instanceId: 'inst-led-3', pinId: 'cathode' },
-        to: { instanceId: 'inst-sw-1', pinId: 'p2' },
-        color: '#64748b',
-      },
-      // D2 -> SW1 -> GND (Switch Input & single Arduino GND connection)
-      {
-        id: 'wire-10',
-        from: { instanceId: 'inst-uno-1', pinId: 'd2' },
-        to: { instanceId: 'inst-sw-1', pinId: 'p1' },
-        color: '#a855f7',
-      },
-      {
-        id: 'wire-11',
-        from: { instanceId: 'inst-sw-1', pinId: 'p2' },
         to: { instanceId: 'inst-uno-1', pinId: 'gnd1' },
-        color: '#64748b',
+        color: '#6b7280',
       },
     ],
+    nextWireNumber: 3,
   };
 }
 
@@ -359,6 +287,9 @@ function cloneCircuit(circuit: CircuitData): CircuitData {
       to: { ...w.to },
       ...(w.waypoints ? { waypoints: w.waypoints.map((pt) => ({ ...pt })) } : {}),
     })),
+    ...(circuit.nextWireNumber !== undefined
+      ? { nextWireNumber: circuit.nextWireNumber }
+      : {}),
   };
 }
 
@@ -446,7 +377,10 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
   theme: loadInitialTheme(),
   libraryOpen: true,
   inspectorOpen: true,
+  serialOpen: false,
   splitRatio: 0.5,
+  fitViewNonce: 1,
+  arduinoIdeInstanceId: null,
 
   setProjectName: (name) =>
     set((state) => ({ projectName: name, editRevision: state.editRevision + 1 })),
@@ -474,8 +408,55 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
   toggleLibrary: () => set((s) => ({ libraryOpen: !s.libraryOpen })),
   setInspectorOpen: (open) => set({ inspectorOpen: open }),
   toggleInspector: () => set((s) => ({ inspectorOpen: !s.inspectorOpen })),
+  setSerialOpen: (open) => set({ serialOpen: open }),
+  toggleSerial: () => set((s) => ({ serialOpen: !s.serialOpen })),
   setSplitRatio: (ratio) =>
     set({ splitRatio: Math.max(0.22, Math.min(0.78, ratio)) }),
+  triggerFitView: () => set((s) => ({ fitViewNonce: s.fitViewNonce + 1 })),
+
+  openArduinoIde: (instanceId) =>
+    set((state) => {
+      const inst = state.circuit.instances.find((i) => i.id === instanceId);
+      if (!inst) return state;
+      return {
+        arduinoIdeInstanceId: instanceId,
+        selectedInstanceId: instanceId,
+        selectedWireId: null,
+      };
+    }),
+
+  closeArduinoIde: () => set({ arduinoIdeInstanceId: null }),
+
+  updateArduinoSketch: (instanceId, patch) =>
+    set((state) => {
+      const target = state.circuit.instances.find((i) => i.id === instanceId);
+      if (!target) return state;
+      const prev = target.properties ?? {};
+      const unchanged =
+        (patch.sketchCode === undefined || patch.sketchCode === prev.sketchCode) &&
+        (patch.sketchFileName === undefined ||
+          patch.sketchFileName === prev.sketchFileName) &&
+        (patch.boardFqbn === undefined || patch.boardFqbn === prev.boardFqbn);
+      if (unchanged) return state;
+
+      return {
+        circuit: {
+          ...state.circuit,
+          instances: state.circuit.instances.map((inst) =>
+            inst.id === instanceId
+              ? {
+                  ...inst,
+                  properties: {
+                    ...inst.properties,
+                    ...patch,
+                  },
+                }
+              : inst
+          ),
+        },
+        editRevision: state.editRevision + 1,
+      };
+    }),
 
   startSimulation: () => {
     const state = get();
@@ -776,7 +757,7 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
       for (const asset of snapshot.assets) {
         nextAssets[asset.id] = asset;
       }
-      const clonedCircuit = cloneCircuit(snapshot.circuit);
+      const clonedCircuit = ensureCircuitWireLabels(cloneCircuit(snapshot.circuit));
       const wiringAudit = auditCircuitWiring(clonedCircuit, nextLibrary);
       return {
         projectName: snapshot.projectName,
@@ -787,11 +768,13 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
         selectedInstanceId: null,
         selectedWireId: null,
         pendingWireStart: null,
+        arduinoIdeInstanceId: null,
         past: [],
         future: [],
         transactionBaseline: null,
         pendingAutosave: null,
         lastAutosavedAt: snapshot.savedAt,
+        fitViewNonce: state.fitViewNonce + 1,
         status: wiringAudit.hasWarnings
           ? {
               type: 'warning',
@@ -1059,6 +1042,8 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
         },
         selectedInstanceId:
           state.selectedInstanceId === instanceId ? null : state.selectedInstanceId,
+        arduinoIdeInstanceId:
+          state.arduinoIdeInstanceId === instanceId ? null : state.arduinoIdeInstanceId,
         pendingWireStart:
           state.pendingWireStart?.instanceId === instanceId
             ? null
@@ -1116,8 +1101,10 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
       return null;
     }
 
+    const { label, nextWireNumber } = allocateNextWireLabel(state.circuit);
     const wire: Wire = {
       id: generateId('wire'),
+      label,
       from,
       to,
       color: color ?? state.wireColor,
@@ -1126,6 +1113,7 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
     const nextCircuit: CircuitData = {
       ...state.circuit,
       wires: [...state.circuit.wires, wire],
+      nextWireNumber,
     };
 
     set({
@@ -1137,7 +1125,7 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
       editRevision: state.editRevision + 1,
       status: {
         type: 'success',
-        text: `Connected ${formatWireEndpoints(wire, nextCircuit, state.library)}.`,
+        text: `Connected ${label}: ${formatWireEndpoints(wire, nextCircuit, state.library)}.`,
       },
     });
     return wire;
@@ -1160,6 +1148,208 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
         editRevision: state.editRevision + 1,
       };
     }),
+
+  reconnectWireEnd: (wireId, end, newPin) => {
+    const state = get();
+    const wire = state.circuit.wires.find((w) => w.id === wireId);
+    if (!wire) return false;
+
+    const currentPin = end === 'from' ? wire.from : wire.to;
+    if (samePinRef(currentPin, newPin)) {
+      return false;
+    }
+
+    const validation = validateReconnectWireEnd(
+      wireId,
+      end,
+      newPin,
+      state.circuit,
+      state.library
+    );
+    if (!validation.ok) {
+      set({
+        status: {
+          type: 'warning',
+          text: validation.message,
+        },
+      });
+      return false;
+    }
+
+    const updatedWire: Wire = {
+      ...wire,
+      from: end === 'from' ? newPin : wire.from,
+      to: end === 'to' ? newPin : wire.to,
+    };
+
+    const nextCircuit: CircuitData = {
+      ...state.circuit,
+      wires: state.circuit.wires.map((w) => (w.id === wireId ? updatedWire : w)),
+    };
+
+    const wireIdx = state.circuit.wires.findIndex((w) => w.id === wireId);
+    const wireTag = getWireDisplayLabel(updatedWire, Math.max(0, wireIdx));
+
+    set({
+      past: pushHistory(state.past, state.circuit),
+      future: [],
+      circuit: nextCircuit,
+      selectedWireId: wireId,
+      selectedInstanceId: null,
+      editRevision: state.editRevision + 1,
+      status: {
+        type: 'success',
+        text: `Reconnected ${wireTag}: ${formatWireEndpoints(updatedWire, nextCircuit, state.library)}.`,
+      },
+    });
+    return true;
+  },
+
+  insertPartInWire: (instanceId, wireId, reversed = false) => {
+    const state = get();
+    const validation = validateInsertInWire(
+      instanceId,
+      wireId,
+      state.circuit,
+      state.library,
+      reversed
+    );
+    if (!validation.ok) {
+      set({
+        status: {
+          type: 'warning',
+          text: validation.message,
+        },
+      });
+      return null;
+    }
+
+    const inst = state.circuit.instances.find((i) => i.id === instanceId);
+    const def = inst ? state.library[inst.componentId] : undefined;
+    const wireIdx = state.circuit.wires.findIndex((w) => w.id === wireId);
+    const wire = wireIdx >= 0 ? state.circuit.wires[wireIdx] : undefined;
+    if (!inst || !def || !wire || def.pins.length !== 2) return null;
+
+    const entryPin: PinRef = {
+      instanceId,
+      pinId: reversed ? def.pins[1].id : def.pins[0].id,
+    };
+    const exitPin: PinRef = {
+      instanceId,
+      pinId: reversed ? def.pins[0].id : def.pins[1].id,
+    };
+
+    const normalized = ensureCircuitWireLabels(state.circuit);
+    const origWire = normalized.wires[wireIdx];
+    const firstLabel = getWireDisplayLabel(origWire, wireIdx);
+    const { label: secondLabel, nextWireNumber } = allocateNextWireLabel(normalized);
+
+    const firstWire: Wire = {
+      id: origWire.id,
+      label: firstLabel,
+      from: { ...origWire.from },
+      to: entryPin,
+      color: origWire.color,
+    };
+    const secondWire: Wire = {
+      id: generateId('wire'),
+      label: secondLabel,
+      from: exitPin,
+      to: { ...origWire.to },
+      color: origWire.color,
+    };
+
+    const nextWires = [...normalized.wires];
+    nextWires.splice(wireIdx, 1, firstWire, secondWire);
+
+    const nextCircuit: CircuitData = {
+      ...normalized,
+      wires: nextWires,
+      nextWireNumber,
+    };
+
+    set({
+      past: pushHistory(state.past, state.circuit),
+      future: [],
+      circuit: nextCircuit,
+      selectedInstanceId: instanceId,
+      selectedWireId: null,
+      editRevision: state.editRevision + 1,
+      status: {
+        type: 'success',
+        text: `Inserted ${inst.label} in ${firstLabel}: ${formatPinEndpoint(firstWire.from, nextCircuit, state.library)} → ${inst.label} → ${formatPinEndpoint(secondWire.to, nextCircuit, state.library)} (${firstLabel}, ${secondLabel}).`,
+      },
+    });
+
+    return { firstWire, secondWire };
+  },
+
+  swapPartWireDirection: (instanceId) => {
+    const state = get();
+    const inst = state.circuit.instances.find((i) => i.id === instanceId);
+    const def = inst ? state.library[inst.componentId] : undefined;
+    if (!inst || !def || def.pins.length !== 2) {
+      set({
+        status: {
+          type: 'warning',
+          text: 'Only two-pin components support swapping wire direction.',
+        },
+      });
+      return false;
+    }
+
+    const pinAId = def.pins[0].id;
+    const pinBId = def.pins[1].id;
+    const hasAttached = state.circuit.wires.some(
+      (w) => w.from.instanceId === instanceId || w.to.instanceId === instanceId
+    );
+    if (!hasAttached) {
+      set({
+        status: {
+          type: 'info',
+          text: `${inst.label} has no attached wires to swap.`,
+        },
+      });
+      return false;
+    }
+
+    const swapPin = (ref: PinRef): PinRef => {
+      if (ref.instanceId !== instanceId) return ref;
+      if (ref.pinId === pinAId) return { instanceId, pinId: pinBId };
+      if (ref.pinId === pinBId) return { instanceId, pinId: pinAId };
+      return ref;
+    };
+
+    const nextWires = state.circuit.wires.map((w) => {
+      if (w.from.instanceId !== instanceId && w.to.instanceId !== instanceId) {
+        return w;
+      }
+      return {
+        ...w,
+        from: swapPin(w.from),
+        to: swapPin(w.to),
+      };
+    });
+
+    const nextCircuit: CircuitData = {
+      ...state.circuit,
+      wires: nextWires,
+    };
+
+    set({
+      past: pushHistory(state.past, state.circuit),
+      future: [],
+      circuit: nextCircuit,
+      selectedInstanceId: instanceId,
+      selectedWireId: null,
+      editRevision: state.editRevision + 1,
+      status: {
+        type: 'success',
+        text: `Swapped wire direction on ${inst.label} (${def.pins[0].name} ⇄ ${def.pins[1].name}).`,
+      },
+    });
+    return true;
+  },
 
   cancelPendingWire: () => set({ pendingWireStart: null }),
 
@@ -1188,7 +1378,7 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
       }
 
       const nextRevision = state.editRevision + 1;
-      const clonedCircuit = cloneCircuit(circuit);
+      const clonedCircuit = ensureCircuitWireLabels(cloneCircuit(circuit));
       const wiringAudit = auditCircuitWiring(clonedCircuit, nextLibrary);
 
       return {
@@ -1200,6 +1390,7 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
         selectedInstanceId: null,
         selectedWireId: null,
         pendingWireStart: null,
+        arduinoIdeInstanceId: null,
         past: [],
         future: [],
         transactionBaseline: null,
@@ -1207,6 +1398,7 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
         editRevision: nextRevision,
         savedRevision: nextRevision,
         currentFilePath: filePath,
+        fitViewNonce: state.fitViewNonce + 1,
         status: wiringAudit.hasWarnings
           ? {
               type: 'warning',
@@ -1232,10 +1424,11 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
       return {
         projectName: 'Untitled Circuit',
         createdAt: new Date().toISOString(),
-        circuit: { instances: [], wires: [] },
+        circuit: { instances: [], wires: [], nextWireNumber: 1 },
         selectedInstanceId: null,
         selectedWireId: null,
         pendingWireStart: null,
+        arduinoIdeInstanceId: null,
         past: [],
         future: [],
         transactionBaseline: null,
@@ -1243,6 +1436,7 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
         editRevision: nextRevision,
         savedRevision: nextRevision,
         currentFilePath: null,
+        fitViewNonce: state.fitViewNonce + 1,
         status: { type: 'info', text: 'Started a new blank circuit.' },
       };
     }),
@@ -1258,6 +1452,7 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
         selectedInstanceId: null,
         selectedWireId: null,
         pendingWireStart: null,
+        arduinoIdeInstanceId: null,
         past: [],
         future: [],
         transactionBaseline: null,
@@ -1265,6 +1460,7 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
         editRevision: nextRevision,
         savedRevision: nextRevision,
         currentFilePath: null,
+        fitViewNonce: state.fitViewNonce + 1,
         status: { type: 'info', text: 'Loaded starter demo circuit.' },
       };
     }),

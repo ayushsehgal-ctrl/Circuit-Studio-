@@ -136,6 +136,12 @@ export interface ComponentInstanceProperties {
   firmwareHex?: string;
   /** Original filename of loaded firmware (e.g. "blink.ino.hex") */
   firmwareFileName?: string;
+  /** Saved Arduino C++ sketch source (.ino) for this Arduino instance */
+  sketchCode?: string;
+  /** Display filename for the sketch (e.g. "Blink.ino") */
+  sketchFileName?: string;
+  /** Selected board FQBN (e.g. "arduino:avr:uno") */
+  boardFqbn?: string;
 }
 
 export interface ComponentInstance {
@@ -157,6 +163,8 @@ export interface PinRef {
 
 export interface Wire {
   id: string;
+  /** Stable human-readable wire number (e.g. "W1", "W2") — optional for backward compatibility */
+  label?: string;
   from: PinRef;
   to: PinRef;
   color: string;
@@ -166,6 +174,8 @@ export interface Wire {
 export interface CircuitData {
   instances: ComponentInstance[];
   wires: Wire[];
+  /** Monotonic counter for stable wire numbering across deletes & undo/redo */
+  nextWireNumber?: number;
 }
 
 export interface ProjectManifest {

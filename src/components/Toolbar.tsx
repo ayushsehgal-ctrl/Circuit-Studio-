@@ -24,6 +24,7 @@ import {
   SparklesIcon,
   StopIcon,
   SunIcon,
+  TerminalIcon,
   TrashIcon,
   UndoIcon,
 } from './Icons';
@@ -48,6 +49,7 @@ export function Toolbar({
   const theme = useCircuitStore((s) => s.theme);
   const libraryOpen = useCircuitStore((s) => s.libraryOpen);
   const inspectorOpen = useCircuitStore((s) => s.inspectorOpen);
+  const serialOpen = useCircuitStore((s) => s.serialOpen);
   const isDirty = useCircuitStore((s) => s.editRevision !== s.savedRevision);
 
   const setProjectName = useCircuitStore((s) => s.setProjectName);
@@ -56,6 +58,7 @@ export function Toolbar({
   const toggleTheme = useCircuitStore((s) => s.toggleTheme);
   const toggleLibrary = useCircuitStore((s) => s.toggleLibrary);
   const toggleInspector = useCircuitStore((s) => s.toggleInspector);
+  const toggleSerial = useCircuitStore((s) => s.toggleSerial);
   const startSimulation = useCircuitStore((s) => s.startSimulation);
   const pauseSimulation = useCircuitStore((s) => s.pauseSimulation);
   const stopSimulation = useCircuitStore((s) => s.stopSimulation);
@@ -89,47 +92,53 @@ export function Toolbar({
     <header className="toolbar">
       {/* Brand + Project Name */}
       <div className="toolbar-group brand-group">
-        <span className="brand-badge">
-          <span className="brand-icon">
-            <BoltIcon size={14} />
-          </span>
-          <span className="brand-text">Circuit Studio</span>
+        <span className="brand-badge" title="Circuit Studio">
+          <BoltIcon size={13} />
         </span>
         <input
           className="project-name-input"
           value={projectName}
           onChange={(e) => setProjectName(e.target.value)}
           aria-label="Project name"
+          title="Project name"
         />
       </div>
 
       <div className="toolbar-divider" />
 
-      {/* File Group */}
+      {/* File Group (slim icon-only with tooltips) */}
       <div className="toolbar-group" role="group" aria-label="Project files">
-        <button className="btn toolbar-btn secondary" onClick={newProject} title="New empty project">
+        <button
+          className="cad-icon-btn"
+          onClick={newProject}
+          title="New empty project"
+          aria-label="New project"
+        >
           <FilePlusIcon size={14} />
-          <span className="btn-label">New</span>
-        </button>
-        <button className="btn toolbar-btn secondary" onClick={loadStarterDemo} title="Load Arduino starter demo">
-          <SparklesIcon size={14} />
-          <span className="btn-label">Demo</span>
         </button>
         <button
-          className="btn toolbar-btn secondary"
+          className="cad-icon-btn"
+          onClick={loadStarterDemo}
+          title="Load starter circuit"
+          aria-label="Load starter circuit"
+        >
+          <SparklesIcon size={14} />
+        </button>
+        <button
+          className="cad-icon-btn"
           onClick={() => void handleOpenClick()}
-          title="Open .csp project file (Ctrl+O)"
+          title="Open .csp project (Ctrl+O)"
+          aria-label="Open project"
         >
           <FolderOpenIcon size={14} />
-          <span className="btn-label">Open</span>
         </button>
         <button
-          className="btn toolbar-btn secondary"
+          className={`cad-icon-btn ${isDirty ? 'has-dot' : ''}`}
           onClick={() => void saveProjectCsp({ saveAs: false })}
-          title="Save .csp project (Ctrl+S · Ctrl+Shift+S for Save As)"
+          title={isDirty ? 'Save .csp project — unsaved changes (Ctrl+S)' : 'Save .csp project (Ctrl+S)'}
+          aria-label="Save project"
         >
           <SaveIcon size={14} />
-          <span className="btn-label">{isDirty ? 'Save*' : 'Save'}</span>
         </button>
         <input
           ref={openFileRef}
@@ -144,13 +153,21 @@ export function Toolbar({
 
       {/* Import Group */}
       <div className="toolbar-group" role="group" aria-label="Import components">
-        <button className="btn toolbar-btn secondary" onClick={onOpenImportCsc} title="Import .csc component package">
+        <button
+          className="cad-icon-btn"
+          onClick={onOpenImportCsc}
+          title="Import .csc component package"
+          aria-label="Import .csc component"
+        >
           <PackageIcon size={14} />
-          <span className="btn-label">.csc</span>
         </button>
-        <button className="btn toolbar-btn secondary" onClick={onOpenImportModel} title="Import 3D model (.glb/.obj/.stl)">
+        <button
+          className="cad-icon-btn"
+          onClick={onOpenImportModel}
+          title="Import 3D model (.glb / .obj / .stl)"
+          aria-label="Import 3D model"
+        >
           <CubeIcon size={14} />
-          <span className="btn-label">3D</span>
         </button>
       </div>
 
@@ -159,7 +176,7 @@ export function Toolbar({
       {/* Edit Group */}
       <div className="toolbar-group" role="group" aria-label="Edit actions">
         <button
-          className="btn toolbar-btn icon-only secondary"
+          className="cad-icon-btn"
           disabled={!canUndo}
           onClick={undo}
           title="Undo (Ctrl+Z)"
@@ -168,7 +185,7 @@ export function Toolbar({
           <UndoIcon size={14} />
         </button>
         <button
-          className="btn toolbar-btn icon-only secondary"
+          className="cad-icon-btn"
           disabled={!canRedo}
           onClick={redo}
           title="Redo (Ctrl+Shift+Z)"
@@ -196,13 +213,17 @@ export function Toolbar({
         </label>
 
         {pendingWireStart && (
-          <button className="btn toolbar-btn warning" onClick={cancelPendingWire}>
+          <button
+            className="btn tiny warning"
+            onClick={cancelPendingWire}
+            title="Cancel pending wire (Esc)"
+          >
             Cancel Wire
           </button>
         )}
 
         <button
-          className="btn toolbar-btn icon-only secondary"
+          className="cad-icon-btn"
           disabled={!selectedInstanceId}
           onClick={() => selectedInstanceId && rotateInstance(selectedInstanceId, 90)}
           title="Rotate selected component +90° (R)"
@@ -211,7 +232,7 @@ export function Toolbar({
           <RotateIcon size={14} />
         </button>
         <button
-          className="btn toolbar-btn icon-only danger-ghost"
+          className="cad-icon-btn danger-hover"
           disabled={!selectedInstanceId && !selectedWireId}
           onClick={deleteSelection}
           title="Delete selected item (Del)"
@@ -223,29 +244,29 @@ export function Toolbar({
 
       <div className="toolbar-spacer" />
 
-      {/* Simulation Group (Primary CTA) */}
+      {/* Simulation Group */}
       <div className="toolbar-group sim-group" role="group" aria-label="Simulation controls">
         {simulationRunning ? (
           <button
-            className="btn sim-cta warning"
+            className="btn sim-cta active"
             onClick={pauseSimulation}
             title="Pause simulation"
           >
-            <PauseIcon size={14} />
+            <PauseIcon size={13} />
             <span>Pause</span>
           </button>
         ) : (
           <button
-            className="btn sim-cta sim-run"
+            className="btn sim-cta"
             onClick={startSimulation}
             title={simulationPaused ? 'Resume simulation' : 'Run DC & Arduino simulation'}
           >
-            <PlayIcon size={14} />
+            <PlayIcon size={13} />
             <span>{simulationPaused ? 'Resume' : 'Run'}</span>
           </button>
         )}
         <button
-          className="btn toolbar-btn icon-only secondary"
+          className="cad-icon-btn"
           onClick={resetSimulation}
           disabled={!simulationRunning && !simulationPaused}
           title="Reset Arduino MCU and Serial Monitor"
@@ -255,19 +276,19 @@ export function Toolbar({
         </button>
         {(simulationRunning || simulationPaused) && (
           <button
-            className="btn toolbar-btn danger"
+            className="cad-icon-btn danger-hover"
             onClick={stopSimulation}
             title="Stop simulation"
+            aria-label="Stop simulation"
           >
             <StopIcon size={13} />
-            <span className="btn-label">Stop</span>
           </button>
         )}
       </div>
 
       <div className="toolbar-divider" />
 
-      {/* View Mode, Sidebar Toggles, Theme */}
+      {/* View Mode & Panel Toggles */}
       <div className="toolbar-group" role="group" aria-label="Workspace layout">
         <div className="segmented-control">
           {(['split', '2d', '3d'] as const).map((mode) => (
@@ -275,6 +296,7 @@ export function Toolbar({
               key={mode}
               className={`seg-btn ${viewMode === mode ? 'active' : ''}`}
               onClick={() => setViewMode(mode)}
+              title={`Switch to ${mode === 'split' ? 'Split 2D/3D' : mode.toUpperCase()} view`}
             >
               {mode === 'split' ? 'Split' : mode.toUpperCase()}
             </button>
@@ -282,30 +304,39 @@ export function Toolbar({
         </div>
 
         <button
-          className={`btn toolbar-btn icon-only ${libraryOpen ? 'active-toggle' : 'secondary'}`}
+          className={`cad-icon-btn ${libraryOpen ? 'active' : ''}`}
           onClick={toggleLibrary}
-          title={libraryOpen ? 'Collapse Component Library' : 'Expand Component Library'}
-          aria-label="Toggle Component Library"
+          title={libraryOpen ? 'Hide Library panel' : 'Show Library panel'}
+          aria-label="Toggle Library panel"
         >
-          <PanelLeftIcon size={15} />
+          <PanelLeftIcon size={14} />
         </button>
 
         <button
-          className={`btn toolbar-btn icon-only ${inspectorOpen ? 'active-toggle' : 'secondary'}`}
+          className={`cad-icon-btn ${inspectorOpen ? 'active' : ''}`}
           onClick={toggleInspector}
-          title={inspectorOpen ? 'Collapse Inspector' : 'Expand Inspector'}
-          aria-label="Toggle Inspector"
+          title={inspectorOpen ? 'Hide Properties panel' : 'Show Properties panel'}
+          aria-label="Toggle Properties panel"
         >
-          <PanelRightIcon size={15} />
+          <PanelRightIcon size={14} />
         </button>
 
         <button
-          className="btn toolbar-btn icon-only secondary"
+          className={`cad-icon-btn ${serialOpen ? 'active' : ''}`}
+          onClick={toggleSerial}
+          title={serialOpen ? 'Hide Serial Monitor dock' : 'Show Serial Monitor dock'}
+          aria-label="Toggle Serial Monitor"
+        >
+          <TerminalIcon size={14} />
+        </button>
+
+        <button
+          className="cad-icon-btn"
           onClick={toggleTheme}
           title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
           aria-label="Toggle color theme"
         >
-          {theme === 'dark' ? <SunIcon size={15} /> : <MoonIcon size={15} />}
+          {theme === 'dark' ? <SunIcon size={14} /> : <MoonIcon size={14} />}
         </button>
       </div>
     </header>
