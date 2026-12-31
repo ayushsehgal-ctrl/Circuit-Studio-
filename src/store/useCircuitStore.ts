@@ -1,7 +1,8 @@
 import { create } from 'zustand';
-import { DEFAULT_BLINK_SKETCH } from '../data/arduinoExamples';
+import { DEFAULT_ARDUINO_SKETCH } from '../data/arduinoExamples';
 import { BUILTIN_COMPONENTS } from '../data/builtinComponents';
 import type { ArduinoPinSnapshot } from '../simulation/arduinoPinMap';
+import type { AvrDebugInfo, AvrPause, DebugStep, SourceLine } from '../simulation/avrDebugger';
 import { STAGE3_DEMO_HEX } from '../simulation/avrSampleHex';
 import { solveCircuitDC, type SimulationResult } from '../simulation/dcSolver';
 import { parseIntelHex } from '../simulation/intelHex';
@@ -16,13 +17,18 @@ import type {
   ComponentDefinition,
   ComponentInstance,
   ComponentInstanceProperties,
+  DrawingMode,
   EditorTool,
+  NetTarget,
   PinRef,
+  SignalBus,
   Vec3,
   ViewMode,
   Wire,
 } from '../types/circuit';
 import { normalizeAngle, snapToGrid } from '../utils/geometry';
+import { placementOffset } from '../utils/drawing';
+import { editBus, MAX_NET_LABELS, netNameError, targetKey } from '../utils/nets';
 import {
   allocateNextWireLabel,
   auditCircuitWiring,
@@ -57,6 +63,20 @@ export interface StatusBanner {
 }
 
 export type UiTheme = 'dark' | 'light';
+export type InspectorTab = 'properties' | 'nets';
+type IdeTab = 'output' | 'problems' | 'serial' | 'plotter';
+
+// Debug images and locations are session-only. They never replace the board's
+// saved release firmware or enter project history, exports or autosaves.
+export interface SimulationDebug {
+  instanceId: string;
+  source?: ComponentInstanceProperties;
+  hex: string;
+  info: AvrDebugInfo;
+  breakpoints: SourceLine[];
+  step: DebugStep;
+  paused?: AvrPause;
+}
 
 function loadInitialTheme(): UiTheme {
   try {
@@ -78,6 +98,7 @@ export interface CircuitStudioState {
   selectedWireId: string | null;
   activeTool: EditorTool;
   viewMode: ViewMode;
+  drawingMode: DrawingMode;
   pendingWireStart: PinRef | null;
   wireColor: string;
   status: StatusBanner | null;
@@ -91,6 +112,7 @@ export interface CircuitStudioState {
   isHydrated: boolean;
   pendingAutosave: AutosaveSnapshot | null;
   lastAutosavedAt: string | null;
+  projectSession: number;
   editRevision: number;
   savedRevision: number;
   currentFilePath: string | null;
@@ -100,29 +122,35 @@ export interface CircuitStudioState {
   simulationPaused: boolean;
   simulationResult: SimulationResult | null;
   arduinoSnapshots: Record<string, ArduinoPinSnapshot>;
-  serialLog: string;
+  serialLogs: ReadonlyMap<string, string>;
   simResetNonce: number;
+  simulationDebug: SimulationDebug | null;
 
   // UI Layout & Theme
   theme: UiTheme;
   libraryOpen: boolean;
   inspectorOpen: boolean;
+  inspectorTab: InspectorTab;
+  netEditorPin: PinRef | null;
   serialOpen: boolean;
   splitRatio: number;
   fitViewNonce: number;
   arduinoIdeInstanceId: string | null;
+  arduinoIdeTab: IdeTab;
 
   // Project actions
   setProjectName: (name: string) => void;
   setStatus: (status: StatusBanner | null) => void;
   setActiveTool: (tool: EditorTool) => void;
   setViewMode: (mode: ViewMode) => void;
+  setDrawingMode: (mode: DrawingMode) => void;
   setWireColor: (color: string) => void;
   setTheme: (theme: UiTheme) => void;
   toggleTheme: () => void;
   setLibraryOpen: (open: boolean) => void;
   toggleLibrary: () => void;
   setInspectorOpen: (open: boolean) => void;
+  setInspectorTab: (tab: InspectorTab) => void;
   toggleInspector: () => void;
   setSerialOpen: (open: boolean) => void;
   toggleSerial: () => void;
@@ -130,24 +158,25 @@ export interface CircuitStudioState {
   triggerFitView: () => void;
   openArduinoIde: (instanceId: string) => void;
   closeArduinoIde: () => void;
+  setArduinoIdeTab: (tab: IdeTab) => void;
   updateArduinoSketch: (
     instanceId: string,
-    patch: {
-      sketchCode?: string;
-      sketchFileName?: string;
-      boardFqbn?: string;
-    }
+    patch: Pick<ComponentInstanceProperties, 'sketchCode' | 'sketchFileName' | 'sketchFiles' | 'boardFqbn'>,
+    recordHistory?: boolean
   ) => void;
 
   // Simulation actions
-  startSimulation: () => void;
+  startSimulation: (step?: DebugStep) => void;
+  startArduinoDebug: (instanceId: string, hex: string, info: AvrDebugInfo, breakpoints: SourceLine[]) => void;
+  setDebugBreakpoints: (points: SourceLine[]) => void;
+  pauseArduinoDebug: (snapshot: AvrPause) => void;
   pauseSimulation: () => void;
   stopSimulation: () => void;
   resetSimulation: () => void;
   recomputeSimulation: () => void;
   applyArduinoSnapshots: (snapshots: Record<string, ArduinoPinSnapshot>) => void;
-  appendSerialOutput: (text: string) => void;
-  clearSerialLog: () => void;
+  appendSerialOutput: (instanceId: string, text: string) => void;
+  clearSerialLog: (instanceId: string) => void;
   loadArduinoFirmware: (instanceId: string, hex: string, fileName: string) => void;
   clearArduinoFirmware: (instanceId: string) => void;
 
@@ -205,6 +234,9 @@ export interface CircuitStudioState {
   ) => { firstWire: Wire; secondWire: Wire } | null;
   swapPartWireDirection: (instanceId: string) => boolean;
   cancelPendingWire: () => void;
+  inspectNet: (target: NetTarget) => void;
+  setNetLabel: (target: NetTarget, name: string) => string | null;
+  updateBus: (originalName: string | null, bus: SignalBus | null) => string | null;
 
   // Save/Load
   loadProject: (payload: {
@@ -216,9 +248,13 @@ export interface CircuitStudioState {
     replaceLibrary?: boolean;
     filePath?: string | null;
   }) => void;
-  markProjectSaved: (filePath?: string | null) => void;
+  markProjectSaved: (filePath: string | null, revision: number) => void;
   newProject: () => void;
   loadStarterDemo: () => void;
+}
+
+export function serialMonitorVisible(state: CircuitStudioState) {
+  return state.arduinoIdeInstanceId ? state.arduinoIdeTab === 'serial' : state.serialOpen;
 }
 
 function makeBuiltinLibrary(): Record<string, ComponentDefinition> {
@@ -241,9 +277,7 @@ function makeStarterCircuit(): CircuitData {
         properties: {
           firmwareHex: STAGE3_DEMO_HEX,
           firmwareFileName: 'stage3_demo.ino.hex',
-          sketchCode: DEFAULT_BLINK_SKETCH,
-          sketchFileName: 'Blink.ino',
-          boardFqbn: 'arduino:avr:uno',
+          ...DEFAULT_ARDUINO_SKETCH,
         },
       },
       {
@@ -274,12 +308,65 @@ function makeStarterCircuit(): CircuitData {
   };
 }
 
+// A project can be replaced while a different circuit is running or paused.
+function idleSimulation() {
+  return {
+    simulationRunning: false,
+    simulationPaused: false,
+    simulationDebug: null,
+    simulationResult: null,
+    arduinoSnapshots: {},
+    serialLogs: new Map<string, string>(),
+  };
+}
+
+// Reopening even the same .csp starts a new session. A pending save from the
+// previous session must never change this project's path or dirty state.
+function resetProjectState(state: CircuitStudioState, filePath: string | null = null) {
+  const revision = state.editRevision + 1;
+  return {
+    ...idleSimulation(),
+    simResetNonce: state.simResetNonce + 1,
+    projectSession: state.projectSession + 1,
+    inspectorTab: 'properties' as const,
+    netEditorPin: null,
+    selectedInstanceId: null,
+    selectedWireId: null,
+    pendingWireStart: null,
+    arduinoIdeInstanceId: null,
+    past: [],
+    future: [],
+    transactionBaseline: null,
+    pendingAutosave: null,
+    lastAutosavedAt: null,
+    editRevision: revision,
+    savedRevision: revision,
+    currentFilePath: filePath,
+    fitViewNonce: state.fitViewNonce + 1,
+  };
+}
+
+function withoutSerialLog(logs: ReadonlyMap<string, string>, id: string) {
+  if (!logs.has(id)) return logs;
+  const next = new Map(logs);
+  next.delete(id);
+  return next;
+}
+
 function cloneCircuit(circuit: CircuitData): CircuitData {
   return {
+    ...circuit,
     instances: circuit.instances.map((i) => ({
       ...i,
       position: { ...i.position },
-      ...(i.properties ? { properties: { ...i.properties } } : {}),
+      ...(i.properties && {
+        properties: {
+          ...i.properties,
+          ...(i.properties.sketchFiles && {
+            sketchFiles: i.properties.sketchFiles.map((file) => ({ ...file })),
+          }),
+        },
+      }),
     })),
     wires: circuit.wires.map((w) => ({
       ...w,
@@ -287,9 +374,8 @@ function cloneCircuit(circuit: CircuitData): CircuitData {
       to: { ...w.to },
       ...(w.waypoints ? { waypoints: w.waypoints.map((pt) => ({ ...pt })) } : {}),
     })),
-    ...(circuit.nextWireNumber !== undefined
-      ? { nextWireNumber: circuit.nextWireNumber }
-      : {}),
+    ...(circuit.netLabels && { netLabels: circuit.netLabels.map((l) => ({ ...l, target: { ...l.target } })) }),
+    ...(circuit.buses && { buses: circuit.buses.map((b) => ({ ...b })) }),
   };
 }
 
@@ -302,6 +388,15 @@ function pushHistory(past: CircuitData[], snapshot: CircuitData): CircuitData[] 
   return next.length > MAX_HISTORY ? next.slice(next.length - MAX_HISTORY) : next;
 }
 
+function circuitEdit(state: CircuitStudioState, circuit: CircuitData) {
+  return {
+    circuit,
+    past: pushHistory(state.past, state.circuit),
+    future: [],
+    editRevision: state.editRevision + 1,
+  };
+}
+
 function generateId(prefix: string): string {
   const rand = Math.random().toString(36).slice(2, 8);
   return `${prefix}-${Date.now().toString(36)}-${rand}`;
@@ -311,7 +406,7 @@ function nextLabelForComponent(
   def: ComponentDefinition,
   instances: ComponentInstance[]
 ): string {
-  const prefix =
+  const prefix = def.model3D.builtinType === 'breadboard' ? 'BB' :
     def.category === 'microcontroller'
       ? 'U'
       : def.category === 'passive'
@@ -352,6 +447,7 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
   selectedWireId: null,
   activeTool: 'select',
   viewMode: 'split',
+  drawingMode: 'breadboard',
   pendingWireStart: null,
   wireColor: '#38bdf8',
   status: null,
@@ -363,24 +459,24 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
   isHydrated: false,
   pendingAutosave: null,
   lastAutosavedAt: null,
+  projectSession: 0,
   editRevision: 0,
   savedRevision: 0,
   currentFilePath: null,
 
-  simulationRunning: false,
-  simulationPaused: false,
-  simulationResult: null,
-  arduinoSnapshots: {},
-  serialLog: '',
+  ...idleSimulation(),
   simResetNonce: 0,
 
   theme: loadInitialTheme(),
   libraryOpen: true,
   inspectorOpen: true,
+  inspectorTab: 'properties',
+  netEditorPin: null,
   serialOpen: false,
   splitRatio: 0.5,
   fitViewNonce: 1,
   arduinoIdeInstanceId: null,
+  arduinoIdeTab: 'output',
 
   setProjectName: (name) =>
     set((state) => ({ projectName: name, editRevision: state.editRevision + 1 })),
@@ -390,8 +486,13 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
       activeTool: tool,
       pendingWireStart: tool === 'wire' ? get().pendingWireStart : null,
     }),
-  setViewMode: (viewMode) => set({ viewMode }),
+  setViewMode: (viewMode) => set({ viewMode, arduinoIdeInstanceId: null }),
+  setDrawingMode: (drawingMode) => set((state) => ({
+    drawingMode, viewMode: state.viewMode === '3d' ? '2d' : state.viewMode,
+    arduinoIdeInstanceId: null,
+  })),
   setWireColor: (wireColor) => set({ wireColor }),
+  setInspectorTab: (inspectorTab) => set({ inspectorTab, inspectorOpen: true }),
   setTheme: (theme) => {
     try {
       window.localStorage.setItem('circuit-studio-theme', theme);
@@ -409,7 +510,11 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
   setInspectorOpen: (open) => set({ inspectorOpen: open }),
   toggleInspector: () => set((s) => ({ inspectorOpen: !s.inspectorOpen })),
   setSerialOpen: (open) => set({ serialOpen: open }),
-  toggleSerial: () => set((s) => ({ serialOpen: !s.serialOpen })),
+  // The toolbar and status bar target the visible monitor, preserving the
+  // circuit dock's position while the IDE occupies the center pane.
+  toggleSerial: () => set((s) => s.arduinoIdeInstanceId
+    ? { arduinoIdeTab: s.arduinoIdeTab === 'serial' ? 'output' : 'serial' }
+    : { serialOpen: !s.serialOpen }),
   setSplitRatio: (ratio) =>
     set({ splitRatio: Math.max(0.22, Math.min(0.78, ratio)) }),
   triggerFitView: () => set((s) => ({ fitViewNonce: s.fitViewNonce + 1 })),
@@ -420,14 +525,16 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
       if (!inst) return state;
       return {
         arduinoIdeInstanceId: instanceId,
+        arduinoIdeTab: state.arduinoIdeInstanceId === instanceId ? state.arduinoIdeTab : 'output',
         selectedInstanceId: instanceId,
         selectedWireId: null,
       };
     }),
 
   closeArduinoIde: () => set({ arduinoIdeInstanceId: null }),
+  setArduinoIdeTab: (arduinoIdeTab) => set({ arduinoIdeTab }),
 
-  updateArduinoSketch: (instanceId, patch) =>
+  updateArduinoSketch: (instanceId, patch, recordHistory = false) =>
     set((state) => {
       const target = state.circuit.instances.find((i) => i.id === instanceId);
       if (!target) return state;
@@ -436,10 +543,14 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
         (patch.sketchCode === undefined || patch.sketchCode === prev.sketchCode) &&
         (patch.sketchFileName === undefined ||
           patch.sketchFileName === prev.sketchFileName) &&
+        (patch.sketchFiles === undefined || patch.sketchFiles === prev.sketchFiles) &&
         (patch.boardFqbn === undefined || patch.boardFqbn === prev.boardFqbn);
       if (unchanged) return state;
 
       return {
+        // File operations are circuit edits; Monaco owns per-tab typing history.
+        ...(recordHistory && { past: pushHistory(state.past, state.circuit) }),
+        future: [],
         circuit: {
           ...state.circuit,
           instances: state.circuit.instances.map((inst) =>
@@ -458,7 +569,35 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
       };
     }),
 
-  startSimulation: () => {
+  startArduinoDebug: (instanceId, hex, info, breakpoints) => {
+    const target = get().circuit.instances.find((i) => i.id === instanceId);
+    if (!target || get().arduinoIdeInstanceId !== instanceId) return;
+    parseIntelHex(hex);
+    set((state) => ({
+      ...idleSimulation(),
+      simResetNonce: state.simResetNonce + 1,
+      simulationDebug: { instanceId, source: target.properties, hex, info, breakpoints, step: 'continue' },
+    }));
+    get().startSimulation();
+  },
+
+  setDebugBreakpoints: (breakpoints) => set(({ simulationDebug }) =>
+    simulationDebug ? { simulationDebug: { ...simulationDebug, breakpoints } } : {}),
+
+  pauseArduinoDebug: (paused) => {
+    const { simulationDebug } = get();
+    if (!simulationDebug) return;
+    const location = paused.location;
+    const where = location ? `${location.name}:${location.line}` : `PC 0x${paused.pc.toString(16)}`;
+    set({
+      simulationRunning: false,
+      simulationPaused: true,
+      simulationDebug: { ...simulationDebug, paused },
+      status: { type: 'info', text: `Debugger paused at ${where}.` },
+    });
+  },
+
+  startSimulation: (step = 'continue') => {
     const state = get();
     const result = solveCircuitDC(state.circuit, state.library, {
       arduinoPins: state.arduinoSnapshots,
@@ -467,6 +606,7 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
     set({
       simulationRunning: true,
       simulationPaused: false,
+      simulationDebug: state.simulationDebug && { ...state.simulationDebug, step, paused: undefined },
       simulationResult: result,
       status:
         errCount > 0
@@ -495,6 +635,7 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
     set({
       simulationRunning: false,
       simulationPaused: false,
+      simulationDebug: null,
       simulationResult: null,
       arduinoSnapshots: {},
       status: { type: 'info', text: 'Simulation stopped.' },
@@ -508,9 +649,14 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
       : null;
     set({
       arduinoSnapshots: {},
-      serialLog: '',
+      serialLogs: new Map(),
       simulationResult: nextResult,
       simResetNonce: state.simResetNonce + 1,
+      ...(state.simulationDebug && {
+        simulationRunning: true,
+        simulationPaused: false,
+        simulationDebug: { ...state.simulationDebug, step: 'continue', paused: undefined },
+      }),
       status: { type: 'info', text: 'Arduino MCU reset.' },
     });
   },
@@ -537,21 +683,23 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
     });
   },
 
-  appendSerialOutput: (text) =>
+  appendSerialOutput: (instanceId, text) =>
     set((state) => {
-      const combined = state.serialLog + text;
-      // Keep the latest 16 KB of serial text to stay responsive
-      return {
-        serialLog: combined.length > 16384 ? combined.slice(combined.length - 16384) : combined,
-      };
+      // Discard queued worker messages after Stop or project replacement.
+      if (!state.simulationRunning || !text ||
+          (state.simulationDebug?.instanceId !== instanceId &&
+           !state.circuit.instances.some((i) => i.id === instanceId && i.properties?.firmwareHex))) return state;
+      const combined = (state.serialLogs.get(instanceId) ?? '') + text;
+      return { serialLogs: new Map(state.serialLogs).set(instanceId, combined.slice(-16384)) };
     }),
 
-  clearSerialLog: () => set({ serialLog: '' }),
+  clearSerialLog: (id) => set((state) => ({ serialLogs: withoutSerialLog(state.serialLogs, id) })),
 
   loadArduinoFirmware: (instanceId, hex, fileName) => {
     // Validate Intel HEX before accepting
     const parsed = parseIntelHex(hex);
     set((state) => ({
+      serialLogs: withoutSerialLog(state.serialLogs, instanceId),
       past: pushHistory(state.past, state.circuit),
       future: [],
       circuit: {
@@ -579,6 +727,7 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
 
   clearArduinoFirmware: (instanceId) =>
     set((state) => ({
+      serialLogs: withoutSerialLog(state.serialLogs, instanceId),
       past: pushHistory(state.past, state.circuit),
       future: [],
       circuit: {
@@ -637,6 +786,8 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
 
     set({
       circuit: cloneCircuit(previous),
+      arduinoIdeInstanceId: previous.instances.some((i) => i.id === state.arduinoIdeInstanceId)
+        ? state.arduinoIdeInstanceId : null,
       past: nextPast,
       future: nextFuture,
       transactionBaseline: null,
@@ -654,14 +805,16 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
     const next = state.future[0];
     const nextFuture = state.future.slice(1);
     const nextPast = pushHistory(state.past, state.circuit);
+    const ideTarget = next.instances.find((i) => i.id === state.arduinoIdeInstanceId)?.id ?? null;
 
     set({
       circuit: cloneCircuit(next),
+      arduinoIdeInstanceId: ideTarget,
       past: nextPast,
       future: nextFuture,
       transactionBaseline: null,
       pendingWireStart: null,
-      selectedInstanceId: null,
+      selectedInstanceId: ideTarget,
       selectedWireId: null,
       editRevision: state.editRevision + 1,
       status: { type: 'info', text: 'Redid action.' },
@@ -738,7 +891,7 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
 
     try {
       await persistenceBackend.saveAutosave(snapshot);
-      set({ lastAutosavedAt: savedAt });
+      if (get().projectSession === state.projectSession) set({ lastAutosavedAt: savedAt });
     } catch {
       // Non-fatal: don't interrupt editing if quota is exceeded
     }
@@ -760,21 +913,15 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
       const clonedCircuit = ensureCircuitWireLabels(cloneCircuit(snapshot.circuit));
       const wiringAudit = auditCircuitWiring(clonedCircuit, nextLibrary);
       return {
+        ...resetProjectState(state),
         projectName: snapshot.projectName,
         createdAt: snapshot.createdAt,
         library: nextLibrary,
         assets: nextAssets,
         circuit: clonedCircuit,
-        selectedInstanceId: null,
-        selectedWireId: null,
-        pendingWireStart: null,
-        arduinoIdeInstanceId: null,
-        past: [],
-        future: [],
-        transactionBaseline: null,
-        pendingAutosave: null,
+        // A recovered snapshot has no associated .csp and still needs saving.
+        savedRevision: state.editRevision,
         lastAutosavedAt: snapshot.savedAt,
-        fitViewNonce: state.fitViewNonce + 1,
         status: wiringAudit.hasWarnings
           ? {
               type: 'warning',
@@ -855,7 +1002,6 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
     const def = state.library[componentId];
     if (!def) return null;
 
-    const offsetStep = (state.circuit.instances.length % 6) * 10;
     const defaultProps: ComponentInstanceProperties | undefined =
       def.id === 'builtin-battery'
         ? { voltageV: def.electricalLimits.maxVoltageV ?? 9 }
@@ -863,20 +1009,23 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
           ? { resistanceOhm: def.electricalLimits.resistanceOhm ?? 220 }
           : def.id === 'builtin-switch'
             ? { closed: false }
-            : undefined;
+            : def.model3D.builtinType === 'arduino-uno' || def.id === 'builtin-arduino-uno'
+              ? { ...DEFAULT_ARDUINO_SKETCH }
+              : undefined;
 
     const instance: ComponentInstance = {
       id: generateId('inst'),
       componentId,
       label: nextLabelForComponent(def, state.circuit.instances),
       position: {
-        x: snapToGrid(position?.x ?? offsetStep - 20),
-        y: snapToGrid(position?.y ?? offsetStep - 15),
+        x: snapToGrid(position?.x ?? 0),
+        y: snapToGrid(position?.y ?? 0),
         z: position?.z ?? 0,
       },
       rotationDeg: 0,
       ...(defaultProps ? { properties: defaultProps } : {}),
     };
+    if (!position) Object.assign(instance.position, placementOffset(state.circuit.instances, [instance], state.library));
 
     set({
       past: pushHistory(state.past, state.circuit),
@@ -887,6 +1036,7 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
       },
       selectedInstanceId: instance.id,
       selectedWireId: null,
+      fitViewNonce: state.fitViewNonce + 1,
       editRevision: state.editRevision + 1,
       status: { type: 'info', text: `Placed ${def.name} (${instance.label}).` },
     });
@@ -1030,16 +1180,20 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
       if (!state.circuit.instances.some((i) => i.id === instanceId)) {
         return state;
       }
+      const wires = state.circuit.wires.filter((w) => w.from.instanceId !== instanceId && w.to.instanceId !== instanceId);
+      const kept = new Set(wires.map((w) => w.id));
       return {
+        serialLogs: withoutSerialLog(state.serialLogs, instanceId),
         past: pushHistory(state.past, state.circuit),
         future: [],
         circuit: {
+          ...state.circuit,
           instances: state.circuit.instances.filter((i) => i.id !== instanceId),
-          wires: state.circuit.wires.filter(
-            (w) =>
-              w.from.instanceId !== instanceId && w.to.instanceId !== instanceId
-          ),
+          wires,
+          netLabels: state.circuit.netLabels?.filter(({ target }) =>
+            'wireId' in target ? kept.has(target.wireId) : target.instanceId !== instanceId),
         },
+        selectedWireId: state.selectedWireId && kept.has(state.selectedWireId) ? state.selectedWireId : null,
         selectedInstanceId:
           state.selectedInstanceId === instanceId ? null : state.selectedInstanceId,
         arduinoIdeInstanceId:
@@ -1142,6 +1296,7 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
         circuit: {
           ...state.circuit,
           wires: state.circuit.wires.filter((w) => w.id !== wireId),
+          netLabels: state.circuit.netLabels?.filter(({ target }) => !('wireId' in target) || target.wireId !== wireId),
         },
         selectedWireId:
           state.selectedWireId === wireId ? null : state.selectedWireId,
@@ -1302,7 +1457,7 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
     const pinBId = def.pins[1].id;
     const hasAttached = state.circuit.wires.some(
       (w) => w.from.instanceId === instanceId || w.to.instanceId === instanceId
-    );
+    ) || state.circuit.netLabels?.some(({ target }) => 'instanceId' in target && target.instanceId === instanceId);
     if (!hasAttached) {
       set({
         status: {
@@ -1334,6 +1489,8 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
     const nextCircuit: CircuitData = {
       ...state.circuit,
       wires: nextWires,
+      netLabels: state.circuit.netLabels?.map((label) => 'wireId' in label.target
+        ? label : { ...label, target: swapPin(label.target) }),
     };
 
     set({
@@ -1352,6 +1509,54 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
   },
 
   cancelPendingWire: () => set({ pendingWireStart: null }),
+
+  inspectNet: (target) => set({
+    inspectorOpen: true, inspectorTab: 'nets', pendingWireStart: null,
+    selectedInstanceId: 'instanceId' in target ? target.instanceId : null,
+    selectedWireId: 'wireId' in target ? target.wireId : null,
+    netEditorPin: 'instanceId' in target ? target : null,
+  }),
+
+  setNetLabel: (target, input) => {
+    const state = get();
+    const { circuit, library } = state;
+    const name = input.trim();
+    if (name) {
+      const error = netNameError(name, circuit.buses);
+      if (error) return error;
+      if ('wireId' in target) {
+        if (!circuit.wires.some((w) => w.id === target.wireId)) return 'Wire no longer exists.';
+      } else {
+        const inst = circuit.instances.find((i) => i.id === target.instanceId);
+        if (!inst || !library[inst.componentId]?.pins.some((p) => p.id === target.pinId)) return 'Pin no longer exists.';
+      }
+    }
+    const key = targetKey(target);
+    const labels = circuit.netLabels ?? [];
+    const current = labels.find((l) => targetKey(l.target) === key);
+    if (name === (current?.name ?? '')) return null;
+    const netLabels = labels.filter((l) => l !== current);
+    if (name) netLabels.push({ name, target: { ...target } });
+    if (netLabels.length > MAX_NET_LABELS) return `Maximum of ${MAX_NET_LABELS} labels reached.`;
+    set({
+      ...circuitEdit(state, { ...circuit, netLabels }),
+      status: { type: 'success', text: name ? `Net label set to ${name}.` : 'Removed net label.' },
+    });
+    return null;
+  },
+
+  updateBus: (original, bus) => {
+    const state = get();
+    const circuit = editBus(state.circuit, original, bus);
+    if (typeof circuit === 'string') return circuit;
+    if (!circuitsEqual(state.circuit, circuit)) {
+      set({
+        ...circuitEdit(state, circuit),
+        status: { type: 'success', text: bus ? `Saved ${bus.name}[${bus.width - 1}:0].` : `Removed ${original} and its taps.` },
+      });
+    }
+    return null;
+  },
 
   loadProject: ({
     projectName,
@@ -1377,28 +1582,16 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
         nextAssets[asset.id] = asset;
       }
 
-      const nextRevision = state.editRevision + 1;
       const clonedCircuit = ensureCircuitWireLabels(cloneCircuit(circuit));
       const wiringAudit = auditCircuitWiring(clonedCircuit, nextLibrary);
 
       return {
+        ...resetProjectState(state, filePath),
         projectName,
         createdAt,
         library: nextLibrary,
         assets: nextAssets,
         circuit: clonedCircuit,
-        selectedInstanceId: null,
-        selectedWireId: null,
-        pendingWireStart: null,
-        arduinoIdeInstanceId: null,
-        past: [],
-        future: [],
-        transactionBaseline: null,
-        pendingAutosave: null,
-        editRevision: nextRevision,
-        savedRevision: nextRevision,
-        currentFilePath: filePath,
-        fitViewNonce: state.fitViewNonce + 1,
         status: wiringAudit.hasWarnings
           ? {
               type: 'warning',
@@ -1412,56 +1605,24 @@ export const useCircuitStore = create<CircuitStudioState>((set, get) => ({
     });
   },
 
-  markProjectSaved: (filePath) =>
-    set((state) => ({
-      savedRevision: state.editRevision,
-      currentFilePath: filePath !== undefined ? filePath : state.currentFilePath,
-    })),
+  markProjectSaved: (filePath, revision) => set({ savedRevision: revision, currentFilePath: filePath }),
 
   newProject: () =>
-    set((state) => {
-      const nextRevision = state.editRevision + 1;
-      return {
-        projectName: 'Untitled Circuit',
-        createdAt: new Date().toISOString(),
-        circuit: { instances: [], wires: [], nextWireNumber: 1 },
-        selectedInstanceId: null,
-        selectedWireId: null,
-        pendingWireStart: null,
-        arduinoIdeInstanceId: null,
-        past: [],
-        future: [],
-        transactionBaseline: null,
-        pendingAutosave: null,
-        editRevision: nextRevision,
-        savedRevision: nextRevision,
-        currentFilePath: null,
-        fitViewNonce: state.fitViewNonce + 1,
-        status: { type: 'info', text: 'Started a new blank circuit.' },
-      };
-    }),
+    set((state) => ({
+      ...resetProjectState(state),
+      projectName: 'Untitled Circuit',
+      createdAt: new Date().toISOString(),
+      circuit: { instances: [], wires: [], nextWireNumber: 1 },
+      status: { type: 'info', text: 'Started a new blank circuit.' },
+    })),
 
   loadStarterDemo: () =>
-    set((state) => {
-      const nextRevision = state.editRevision + 1;
-      return {
-        projectName: 'Arduino Blink Starter',
-        createdAt: new Date().toISOString(),
-        library: { ...makeBuiltinLibrary(), ...state.library },
-        circuit: makeStarterCircuit(),
-        selectedInstanceId: null,
-        selectedWireId: null,
-        pendingWireStart: null,
-        arduinoIdeInstanceId: null,
-        past: [],
-        future: [],
-        transactionBaseline: null,
-        pendingAutosave: null,
-        editRevision: nextRevision,
-        savedRevision: nextRevision,
-        currentFilePath: null,
-        fitViewNonce: state.fitViewNonce + 1,
-        status: { type: 'info', text: 'Loaded starter demo circuit.' },
-      };
-    }),
+    set((state) => ({
+      ...resetProjectState(state),
+      projectName: 'Arduino Blink Starter',
+      createdAt: new Date().toISOString(),
+      library: { ...makeBuiltinLibrary(), ...state.library },
+      circuit: makeStarterCircuit(),
+      status: { type: 'info', text: 'Loaded starter demo circuit.' },
+    })),
 }));

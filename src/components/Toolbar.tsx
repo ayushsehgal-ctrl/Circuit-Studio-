@@ -1,5 +1,5 @@
 import { useRef } from 'react';
-import { WIRE_COLORS, useCircuitStore } from '../store/useCircuitStore';
+import { WIRE_COLORS, serialMonitorVisible, useCircuitStore } from '../store/useCircuitStore';
 import { readFileAsUint8Array } from '../utils/download';
 import {
   loadCspBytesIntoStore,
@@ -37,7 +37,7 @@ export function Toolbar({
   onOpenImportModel: () => void;
 }) {
   const projectName = useCircuitStore((s) => s.projectName);
-  const viewMode = useCircuitStore((s) => s.viewMode);
+  const viewMode = useCircuitStore((s) => s.arduinoIdeInstanceId ? null : s.viewMode);
   const wireColor = useCircuitStore((s) => s.wireColor);
   const selectedInstanceId = useCircuitStore((s) => s.selectedInstanceId);
   const selectedWireId = useCircuitStore((s) => s.selectedWireId);
@@ -49,7 +49,7 @@ export function Toolbar({
   const theme = useCircuitStore((s) => s.theme);
   const libraryOpen = useCircuitStore((s) => s.libraryOpen);
   const inspectorOpen = useCircuitStore((s) => s.inspectorOpen);
-  const serialOpen = useCircuitStore((s) => s.serialOpen);
+  const serialOpen = useCircuitStore(serialMonitorVisible);
   const isDirty = useCircuitStore((s) => s.editRevision !== s.savedRevision);
 
   const setProjectName = useCircuitStore((s) => s.setProjectName);
@@ -258,7 +258,7 @@ export function Toolbar({
         ) : (
           <button
             className="btn sim-cta"
-            onClick={startSimulation}
+            onClick={() => startSimulation()}
             title={simulationPaused ? 'Resume simulation' : 'Run DC & Arduino simulation'}
           >
             <PlayIcon size={13} />
@@ -295,6 +295,7 @@ export function Toolbar({
             <button
               key={mode}
               className={`seg-btn ${viewMode === mode ? 'active' : ''}`}
+              aria-pressed={viewMode === mode}
               onClick={() => setViewMode(mode)}
               title={`Switch to ${mode === 'split' ? 'Split 2D/3D' : mode.toUpperCase()} view`}
             >
@@ -324,8 +325,9 @@ export function Toolbar({
         <button
           className={`cad-icon-btn ${serialOpen ? 'active' : ''}`}
           onClick={toggleSerial}
-          title={serialOpen ? 'Hide Serial Monitor dock' : 'Show Serial Monitor dock'}
+          title={serialOpen ? 'Hide Serial Monitor' : 'Show Serial Monitor'}
           aria-label="Toggle Serial Monitor"
+          aria-pressed={serialOpen}
         >
           <TerminalIcon size={14} />
         </button>

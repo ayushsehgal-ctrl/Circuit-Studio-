@@ -1,3 +1,6 @@
+import type { SketchFile } from '../../shared/arduinoSketch.mjs';
+import type { AvrDebugInfo, DebugStep, SourceLine } from '../simulation/avrDebugger';
+
 export interface DesktopBinaryFile {
   filePath: string;
   name: string;
@@ -37,6 +40,18 @@ export interface ArduinoBoardInfo {
   fqbn: string;
 }
 
+export interface ArduinoBoardDetails {
+  name: string;
+  version: string;
+  options: Array<{
+    key: string;
+    label: string;
+    values: Array<{ id: string; label: string }>;
+    defaultValue: string;
+  }>;
+  programmers: Array<{ id: string; name: string }>;
+}
+
 export interface CompilerDiagnostic {
   file: string;
   line: number;
@@ -45,12 +60,26 @@ export interface CompilerDiagnostic {
   message: string;
 }
 
+export interface HardwarePause {
+  id: number;
+  status: 'paused';
+  reason: string;
+  frames: Array<{ fn: string; file: string; line: number; pc?: string; location?: SourceLine }>;
+  variables: Array<{ name: string; type?: string; value?: string }>;
+}
+
+export type HardwareDebugSession = HardwarePause | { id: number; status: 'running' };
+export type HardwareDebugAction = DebugStep | 'pause' | 'stop';
+type HardwareDebugEvent = HardwareDebugSession | { id: number; status: 'closed'; error?: string };
+
 export interface ArduinoCompileResult {
   ok: boolean;
   hex: string | null;
   stdout: string;
   stderr: string;
   diagnostics: CompilerDiagnostic[];
+  debug?: AvrDebugInfo;
+  hardwareDebug?: HardwarePause;
   summary: string;
 }
 
@@ -63,6 +92,12 @@ export interface ArduinoLibraryInfo {
   installed: boolean;
 }
 
+export interface ArduinoLibraryExample {
+  id: string;
+  name: string;
+  library: string;
+}
+
 export interface ArduinoCoreInfo {
   id: string;
   name: string;
@@ -71,21 +106,39 @@ export interface ArduinoCoreInfo {
   installed: boolean;
 }
 
+export interface ArduinoCommandResult {
+  ok: boolean;
+  output: string;
+}
+
+export interface ArduinoProgrammer {
+  programmer: string;
+  directUsb: boolean;
+}
+
+export interface ArduinoSketchBuild {
+  code: string;
+  sketchName: string;
+  sketchFiles?: SketchFile[];
+  fqbn: string;
+  warnings?: 'none' | 'default' | 'more' | 'all';
+  verbose?: boolean;
+}
+
 export interface ArduinoDesktopAPI {
   getStatus: () => Promise<ArduinoCliStatus>;
   listPorts: () => Promise<ArduinoPortInfo[]>;
   listBoards: () => Promise<ArduinoBoardInfo[]>;
-  compile: (args: {
-    code: string;
-    sketchName: string;
-    fqbn: string;
-  }) => Promise<ArduinoCompileResult>;
-  upload: (args: {
-    code: string;
-    sketchName: string;
-    fqbn: string;
-    port: string;
-  }) => Promise<ArduinoCompileResult>;
+  boardDetails: (fqbn: string) => Promise<ArduinoBoardDetails>;
+  compile: (args: ArduinoSketchBuild) => Promise<ArduinoCompileResult>;
+  debugSimulator: (args: ArduinoSketchBuild) => Promise<ArduinoCompileResult>;
+  debugCheck: (args: { fqbn: string; port: string; programmer?: string }) => Promise<boolean>;
+  debugControl: (id: number, action: HardwareDebugAction, points?: SourceLine[]) => Promise<void>;
+  onDebugEvent: (callback: (state: HardwareDebugEvent) => void) => () => void;
+  exportBinaries: (args: ArduinoSketchBuild) => Promise<ArduinoCompileResult>;
+  upload: (args: ArduinoSketchBuild & { port: string; debug?: boolean } & Partial<ArduinoProgrammer>) => Promise<ArduinoCompileResult>;
+  burnBootloader: (args: ArduinoProgrammer & { fqbn: string; port: string; verbose: boolean }) => Promise<ArduinoCommandResult>;
+  cancelBuild: () => Promise<void>;
   startSerialMonitor: (args: {
     port: string;
     baud: number;
@@ -94,16 +147,29 @@ export interface ArduinoDesktopAPI {
   sendSerialMonitor: (text: string) => Promise<{ ok: boolean }>;
   stopSerialMonitor: () => Promise<{ ok: boolean }>;
   libList: () => Promise<ArduinoLibraryInfo[]>;
+  libExamples: (fqbn: string) => Promise<ArduinoLibraryExample[]>;
+  openLibraryExample: (fqbn: string, id: string) => Promise<SketchFile[]>;
+  libUpdateIndex: () => Promise<ArduinoCommandResult>;
   libSearch: (query: string) => Promise<{ libraries: ArduinoLibraryInfo[]; error: string }>;
-  libInstall: (name: string) => Promise<{ ok: boolean; output: string }>;
-  libUninstall: (name: string) => Promise<{ ok: boolean; output: string }>;
+  libInstall: (name: string) => Promise<ArduinoCommandResult>;
+  libInstallZip: () => Promise<ArduinoCommandResult | null>;
+  libUninstall: (name: string) => Promise<ArduinoCommandResult>;
   coreList: () => Promise<Array<{ id: string; installed: string; latest: string; name: string }>>;
   coreSearch: (query: string) => Promise<{ cores: ArduinoCoreInfo[]; error: string }>;
-  coreInstall: (id: string) => Promise<{ ok: boolean; output: string }>;
-  coreUninstall: (id: string) => Promise<{ ok: boolean; output: string }>;
+  coreInstall: (id: string) => Promise<ArduinoCommandResult>;
+  coreUninstall: (id: string) => Promise<ArduinoCommandResult>;
+  getBoardUrls: () => Promise<string[]>;
+  setBoardUrls: (urls: string[]) => Promise<string[]>;
+  coreUpdateIndex: () => Promise<ArduinoCommandResult>;
   onLog: (callback: (text: string) => void) => () => void;
   onSerialData: (callback: (text: string) => void) => () => void;
   onSerialClosed: (callback: (code: number) => void) => () => void;
+}
+
+export interface SketchbookContents {
+  dir: string;
+  isDefault: boolean;
+  names: string[];
 }
 
 export interface ElectronDesktopAPI {
@@ -126,6 +192,15 @@ export interface ElectronDesktopAPI {
     suggestedName: string;
     text: string;
   }) => Promise<DesktopSaveResult | null>;
+  openSketchFolderDialog: () => Promise<SketchFile[] | null>;
+  exportSketchFolderDialog: (files: SketchFile[]) => Promise<DesktopSaveResult | null>;
+  sketchbook: {
+    list: () => Promise<SketchbookContents>;
+    open: (name: string) => Promise<SketchFile[]>;
+    save: (files: SketchFile[]) => Promise<string>;
+    choose: (reset?: boolean) => Promise<SketchbookContents | null>;
+    show: () => Promise<void>;
+  };
   consumePendingCsp: () => Promise<DesktopBinaryFile | null>;
   setDirtyState: (dirty: boolean, projectName: string) => void;
   confirmClose: () => void;

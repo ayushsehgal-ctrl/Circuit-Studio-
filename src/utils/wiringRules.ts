@@ -226,6 +226,7 @@ export function getPinWireLimit(
 ): number {
   const inst = circuit.instances.find((i) => i.id === pinRef.instanceId);
   const def = inst ? library[inst.componentId] : undefined;
+  if (def?.model3D.builtinType === 'breadboard') return 1;
   return isArduinoComponent(def) ? ARDUINO_PIN_WIRE_LIMIT : DEFAULT_PIN_WIRE_LIMIT;
 }
 

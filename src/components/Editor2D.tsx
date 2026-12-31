@@ -5,7 +5,9 @@ import type {
   WheelEvent as ReactWheelEvent,
 } from 'react';
 import { useCircuitStore } from '../store/useCircuitStore';
+import { contactStrip } from '../data/breadboard';
 import type { PinRef, PinType, Vec2 } from '../types/circuit';
+import { drawingLibrary } from '../utils/drawing';
 import { findPin, getPinWorld2D } from '../utils/geometry';
 import { computePinCallouts } from '../utils/pinLabels';
 import { getCircuitBounds2D, routeCircuitWires } from '../utils/wireRouting';
@@ -15,6 +17,7 @@ import {
   validateReconnectWireEnd,
 } from '../utils/wiringRules';
 import { PartContextMenu, type PartContextMenuState } from './PartContextMenu';
+import { BreadboardSurface, SchematicSymbol } from './CircuitSymbols';
 
 const WIRE_SNAP_THRESHOLD_2D = 6.0; // mm
 const WIRE_DRAG_START_PX = 4;
@@ -49,7 +52,11 @@ function svgToDataUri(svg: string): string {
 
 export function Editor2D() {
   const circuit = useCircuitStore((s) => s.circuit);
-  const library = useCircuitStore((s) => s.library);
+  const physicalLibrary = useCircuitStore((s) => s.library);
+  const drawingMode = useCircuitStore((s) => s.drawingMode);
+  const setDrawingMode = useCircuitStore((s) => s.setDrawingMode);
+  const schematic = drawingMode === 'schematic';
+  const library = useMemo(() => drawingLibrary(physicalLibrary, drawingMode), [physicalLibrary, drawingMode]);
   const theme = useCircuitStore((s) => s.theme);
   const selectedInstanceId = useCircuitStore((s) => s.selectedInstanceId);
   const selectedWireId = useCircuitStore((s) => s.selectedWireId);
@@ -77,6 +84,8 @@ export function Editor2D() {
   const [mouseWorld, setMouseWorld] = useState<Vec2>({ x: 0, y: 0 });
   const [hoveredPin, setHoveredPin] = useState<{
     label: string;
+    instanceId: string;
+    strip?: string;
     x: number;
     y: number;
   } | null>(null);
@@ -149,15 +158,16 @@ export function Editor2D() {
   }, [circuit.instances, library, routedWires]);
 
   // Fit on initial mount and whenever a project is loaded/reset (fitViewNonce)
-  const lastFittedNonceRef = useRef<number | null>(null);
+  const lastFit = useRef('');
   useEffect(() => {
-    if (lastFittedNonceRef.current === fitViewNonce) return;
-    lastFittedNonceRef.current = fitViewNonce;
+    const key = `${drawingMode}:${fitViewNonce}`;
+    if (lastFit.current === key) return;
     const id = window.requestAnimationFrame(() => {
+      lastFit.current = key;
       fitViewToCircuit();
     });
     return () => window.cancelAnimationFrame(id);
-  }, [fitViewNonce, fitViewToCircuit]);
+  }, [drawingMode, fitViewNonce, fitViewToCircuit]);
 
   function zoomBy(factor: number) {
     setViewBox((vb) => {
@@ -175,15 +185,11 @@ export function Editor2D() {
   }
 
   function clientToWorld(clientX: number, clientY: number): Vec2 {
-    const svg = svgRef.current;
-    if (!svg) return { x: 0, y: 0 };
-    const rect = svg.getBoundingClientRect();
-    const nx = (clientX - rect.left) / Math.max(1, rect.width);
-    const ny = (clientY - rect.top) / Math.max(1, rect.height);
-    return {
-      x: viewBox.x + nx * viewBox.w,
-      y: viewBox.y + ny * viewBox.h,
-    };
+    // Account for letterboxing after changing split ratio or opening a dock.
+    const transform = svgRef.current?.getScreenCTM();
+    if (!transform) return { x: 0, y: 0 };
+    const { x, y } = new DOMPoint(clientX, clientY).matrixTransform(transform.inverse());
+    return { x, y };
   }
 
   function onWheel(e: ReactWheelEvent<SVGSVGElement>) {
@@ -454,11 +460,11 @@ export function Editor2D() {
   const pinTextColor = isLight ? '#27272a' : '#d4d4d8';
 
   return (
-    <div className="editor-pane">
+    <div className="editor-pane drawing-pane">
       <div className="pane-header">
-        <div className="pane-header-left">
-          <span className="pane-badge badge-2d">2D</span>
-          <span className="pane-title">Schematic</span>
+        <div className="drawing-switch" role="group" aria-label="Circuit drawing">
+          <button aria-pressed={!schematic} onClick={() => setDrawingMode('breadboard')}>Breadboard</button>
+          <button aria-pressed={schematic} onClick={() => setDrawingMode('schematic')}>Schematic</button>
         </div>
         <div className="pane-controls">
           <button
@@ -489,12 +495,15 @@ export function Editor2D() {
       <svg
         ref={svgRef}
         className="editor-2d-svg"
+        data-drawing={drawingMode}
+        aria-label={schematic ? 'Schematic drawing' : 'Breadboard drawing'}
         style={wireDrag?.active ? { cursor: 'grabbing' } : undefined}
         viewBox={`${viewBox.x} ${viewBox.y} ${viewBox.w} ${viewBox.h}`}
         onWheel={onWheel}
         onPointerDown={onCanvasPointerDown}
         onPointerMove={onCanvasPointerMove}
         onPointerUp={onCanvasPointerUp}
+        onPointerCancel={onCanvasPointerUp}
       >
         <defs>
           <pattern id="grid-minor" width="5" height="5" patternUnits="userSpaceOnUse">
@@ -514,6 +523,15 @@ export function Editor2D() {
         <line x1="-1000" y1="0" x2="1000" y2="0" stroke={axisColor} strokeWidth="0.32" strokeDasharray="2 3" opacity="0.55" />
         <line x1="0" y1="-1000" x2="0" y2="1000" stroke={axisColor} strokeWidth="0.32" strokeDasharray="2 3" opacity="0.55" />
 
+        {/* Sockets are above jumpers, but the board body sits under them. */}
+        {circuit.instances.map((inst) => library[inst.componentId]?.model3D.builtinType === 'breadboard' && (
+          <g key={inst.id} className="board-surface" transform={`translate(${inst.position.x}, ${inst.position.y}) rotate(${inst.rotationDeg})`}
+            style={{ cursor: 'grab' }} onPointerDown={(e) => onInstancePointerDown(e, inst.id, inst.position.x, inst.position.y)}
+            onContextMenu={(e) => onInstanceContextMenu(e, inst.id)}>
+            <BreadboardSurface schematic={schematic} />
+          </g>
+        ))}
+
         {/* Routed Orthogonal Wires (drawn cleanly around components with crossing halos) */}
         {circuit.wires.map((wire, wireIdx) => {
           const routed = routedWires[wire.id];
@@ -530,6 +548,7 @@ export function Editor2D() {
             <g
               key={wire.id}
               className="wire-2d"
+              data-wire={wire.id}
               style={{
                 cursor: isBeingDragged ? 'grabbing' : 'grab',
                 opacity: isBeingDragged ? 0.25 : 1,
@@ -544,7 +563,7 @@ export function Editor2D() {
                 d={d}
                 fill="none"
                 stroke={canvasBg}
-                strokeWidth={isSelected ? '3.4' : '2.7'}
+                strokeWidth={isSelected ? 3.4 : schematic ? 1.7 : 2.7}
                 strokeLinecap="round"
                 strokeLinejoin="round"
               />
@@ -580,7 +599,7 @@ export function Editor2D() {
                 d={d}
                 fill="none"
                 stroke={wire.color}
-                strokeWidth={isSelected ? '1.65' : '1.25'}
+                strokeWidth={isSelected ? 1.65 : schematic ? 0.7 : 1.25}
                 strokeLinecap="round"
                 strokeLinejoin="round"
               />
@@ -681,6 +700,7 @@ export function Editor2D() {
         {circuit.instances.map((inst) => {
           const def = library[inst.componentId];
           if (!def) return null;
+          const board = def.model3D.builtinType === 'breadboard';
           const isSelected = selectedInstanceId === inst.id;
           const w = def.dimensions.width;
           const h = def.dimensions.depth;
@@ -692,7 +712,7 @@ export function Editor2D() {
           const isLed = def.model3D.builtinType === 'led' || def.id === 'builtin-led';
           const isMotor =
             def.model3D.builtinType === 'dc-motor' || def.id === 'builtin-dc-motor';
-          const callouts = computePinCallouts(def);
+          const callouts = schematic || board ? [] : computePinCallouts(def);
           const hasDenseTop = callouts.some((c) => c.side === 'top' && c.isDenseRow);
           const hasDenseBottom = callouts.some((c) => c.side === 'bottom' && c.isDenseRow);
           const designatorY = hasDenseTop ? -h / 2 - 14.5 : -h / 2 - 3.0;
@@ -701,6 +721,8 @@ export function Editor2D() {
           return (
             <g
               key={inst.id}
+              data-part={inst.id}
+              data-selected={isSelected}
               transform={`translate(${inst.position.x}, ${inst.position.y}) rotate(${inst.rotationDeg})`}
               onPointerDown={(e) =>
                 onInstancePointerDown(e, inst.id, inst.position.x, inst.position.y)
@@ -743,7 +765,9 @@ export function Editor2D() {
               )}
 
               {/* 2D Symbol */}
-              {uri ? (
+              {board ? null : schematic ? (
+                <SchematicSymbol def={def} instance={inst} lit={sim?.ledLit} />
+              ) : uri ? (
                 <image
                   href={uri}
                   x={-w / 2}
@@ -766,7 +790,7 @@ export function Editor2D() {
               )}
 
               {/* Dynamic 2D Switch lever overlay */}
-              {isSwitch && (
+              {!schematic && isSwitch && (
                 <line
                   x1={-8}
                   y1={0}
@@ -780,7 +804,7 @@ export function Editor2D() {
               )}
 
               {/* Dynamic 2D LED lit indicator (crisp CAD fill, no neon glow) */}
-              {isLed && sim?.ledLit && (
+              {!schematic && isLed && sim?.ledLit && (
                 <circle
                   cx="0"
                   cy="0"
@@ -794,7 +818,7 @@ export function Editor2D() {
               )}
 
               {/* Dynamic 2D DC Motor spinning rotor overlay */}
-              {isMotor && sim && (sim.motorRpm ?? 0) !== 0 && (
+              {!schematic && isMotor && sim && (sim.motorRpm ?? 0) !== 0 && (
                 <g pointerEvents="none">
                   <g>
                     <line x1="-8" y1="0" x2="8" y2="0" stroke="#38bdf8" strokeWidth="1.4" strokeLinecap="round" />
@@ -870,16 +894,8 @@ export function Editor2D() {
               )}
 
               {/* Every Pin: leader line + always-visible non-overlapping label + interactive pad */}
-              {callouts.map((callout) => {
-                const { pin } = callout;
-                const isPendingStart =
-                  pendingWireStart?.instanceId === inst.id &&
-                  pendingWireStart?.pinId === pin.id;
-                const worldPin = getPinWorld2D(inst, pin);
-                const wireCount = pinWireCounts.get(`${inst.id}:${pin.id}`) ?? 0;
-
-                return (
-                  <g key={pin.id}>
+              {callouts.map((callout) => (
+                  <g key={callout.pin.id}>
                     {/* Leader line from pin to callout label */}
                     <line
                       x1={callout.px}
@@ -904,7 +920,7 @@ export function Editor2D() {
                       fontSize={callout.isDenseRow ? '1.85' : '2.15'}
                       fontWeight="600"
                       fontFamily="ui-monospace, monospace"
-                      fill={isPendingStart ? labelSelectedColor : pinTextColor}
+                      fill={pinTextColor}
                       stroke={canvasBg}
                       strokeWidth="0.9"
                       strokeLinejoin="round"
@@ -913,25 +929,39 @@ export function Editor2D() {
                     >
                       {callout.label}
                     </text>
+                  </g>
+              ))}
 
-                    {/* Interactive pin hit target */}
+              {def.pins.map((pin) => {
+                const isPendingStart = pendingWireStart?.instanceId === inst.id && pendingWireStart.pinId === pin.id;
+                const worldPin = getPinWorld2D(inst, pin);
+                const wireCount = pinWireCounts.get(`${inst.id}:${pin.id}`) ?? 0;
+                const strip = board ? contactStrip(pin.id) : undefined;
+                const highlight = board && hoveredPin?.instanceId === inst.id && hoveredPin.strip === strip;
+                const color = board && !schematic ? '#364254' : PIN_COLORS[pin.type];
+                return (
                     <g
+                      key={pin.id}
+                      data-pin={pin.id}
+                      aria-label={`${inst.label} ${pin.name}`}
                       transform={`translate(${pin.position2D.x}, ${pin.position2D.y})`}
                       style={{ cursor: 'crosshair' }}
                       onPointerDown={(e) => {
                         e.stopPropagation();
+                        if (e.button !== 0) return;
                         handlePinClick({ instanceId: inst.id, pinId: pin.id });
                       }}
                       onPointerEnter={() =>
                         setHoveredPin({
-                          label: `${inst.label} ${pin.name} (${pin.type})`,
+                          label: `${inst.label} ${pin.name} (${strip ?? pin.type})`,
+                          instanceId: inst.id, strip,
                           x: worldPin.x,
                           y: worldPin.y - 4.5,
                         })
                       }
                       onPointerLeave={() => setHoveredPin(null)}
                     >
-                      <circle r="1.3" fill="transparent" />
+                      <circle r={board ? 1.24 : 1.4} fill="transparent" />
                       {wireCount >= 2 && (
                         <circle
                           r="1.35"
@@ -941,13 +971,12 @@ export function Editor2D() {
                         />
                       )}
                       <circle
-                        r={isPendingStart ? '1.25' : wireCount > 0 ? '0.95' : '0.8'}
-                        fill={PIN_COLORS[pin.type] ?? '#a1a1aa'}
-                        stroke={isPendingStart ? labelSelectedColor : pinStroke}
-                        strokeWidth={isPendingStart ? '0.55' : '0.32'}
+                        r={isPendingStart ? 1.15 : wireCount > 0 ? 0.95 : board ? 0.68 : 0.8}
+                        fill={highlight ? '#22c55e' : isPendingStart ? labelSelectedColor : color}
+                        stroke={highlight || isPendingStart ? labelSelectedColor : board && wireCount ? '#f59e0b' : board ? 'none' : pinStroke}
+                        strokeWidth={board || isPendingStart ? 0.5 : 0.32}
                       />
                     </g>
-                  </g>
                 );
               })}
             </g>

@@ -3,11 +3,13 @@ import type {
   AvrWorkerCommand,
   AvrWorkerEvent,
 } from './arduinoPinMap';
+import type { AvrPause } from './avrDebugger';
 
 export interface AvrWorkerCallbacks {
   onState: (snapshots: Record<string, ArduinoPinSnapshot>) => void;
   onSerial: (instanceId: string, text: string) => void;
   onError: (message: string, instanceId?: string) => void;
+  onDebugPause: (snapshot: AvrPause) => void;
 }
 
 /**
@@ -34,6 +36,8 @@ export class AvrWorkerClient {
           this.callbacks.onState(msg.snapshots);
         } else if (msg.type === 'serial') {
           this.callbacks.onSerial(msg.instanceId, msg.text);
+        } else if (msg.type === 'debug-pause') {
+          this.callbacks.onDebugPause(msg.snapshot);
         } else if (msg.type === 'error') {
           this.callbacks.onError(msg.message, msg.instanceId);
         }
@@ -53,7 +57,8 @@ export class AvrWorkerClient {
 
   terminate(): void {
     if (this.worker) {
-      this.worker.postMessage({ type: 'dispose' } satisfies AvrWorkerCommand);
+      this.worker.onmessage = null;
+      this.worker.onerror = null;
       this.worker.terminate();
       this.worker = null;
     }

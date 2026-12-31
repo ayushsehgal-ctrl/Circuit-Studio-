@@ -1,5 +1,8 @@
 import { loader } from '@monaco-editor/react';
-import * as monaco from 'monaco-editor';
+// Keep the standalone editor features, but only ship the C/C++ grammar and editor worker.
+import * as monaco from 'monaco-editor/editor';
+import 'monaco-editor/features/register.all.js';
+import 'monaco-editor/languages/definitions/cpp/register.js';
 import editorWorker from 'monaco-editor/editor/editor.worker.js?worker';
 
 let initialized = false;

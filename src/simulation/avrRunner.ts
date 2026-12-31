@@ -53,6 +53,7 @@ export class AvrRunner {
   private readonly portsByName: Record<AvrPortName, AVRIOPort>;
   private readonly dutyAcc: Record<string, PinDutyAccumulator> = {};
   private readonly rxQueue: number[] = [];
+  private readonly serialDecoder = new TextDecoder();
   private windowStartCycle = 0;
   private serialBuffer = '';
 
@@ -80,9 +81,10 @@ export class AvrRunner {
 
     // Capture Serial TX bytes
     this.usart.onByteTransmit = (byte) => {
-      const ch = String.fromCharCode(byte);
+      const ch = byte < 0x80 ? String.fromCharCode(byte)
+        : this.serialDecoder.decode(Uint8Array.of(byte), { stream: true });
       this.serialBuffer += ch;
-      if (this.onSerialOutput) {
+      if (ch && this.onSerialOutput) {
         this.onSerialOutput(ch);
       }
     };
@@ -141,6 +143,7 @@ export class AvrRunner {
     this.timer2.reset();
     this.usart.reset();
     this.rxQueue.length = 0;
+    this.serialDecoder.decode();
     this.serialBuffer = '';
     this.windowStartCycle = 0;
     for (const mapping of ARDUINO_UNO_PIN_MAP) {
@@ -168,28 +171,26 @@ export class AvrRunner {
    * Queues text to be received by the Arduino via USART0 RX.
    */
   queueSerialRx(text: string): void {
-    for (let i = 0; i < text.length; i++) {
-      this.rxQueue.push(text.charCodeAt(i) & 0xff);
-    }
+    for (const byte of new TextEncoder().encode(text)) this.rxQueue.push(byte);
     this.pumpSerialRx();
   }
 
   private pumpSerialRx(): void {
     if (this.rxQueue.length === 0) return;
-    if (this.usart.rxBusy) return;
-    const nextByte = this.rxQueue.shift()!;
-    this.usart.writeByte(nextByte);
+    // Keep the first byte queued until Serial.begin() enables RX.
+    if (this.usart.writeByte(this.rxQueue[0])) this.rxQueue.shift();
   }
 
   /**
    * Executes the AVR CPU for the requested number of clock cycles.
    */
-  stepCycles(cyclesToRun: number): void {
+  stepCycles(cyclesToRun: number, shouldPause?: () => boolean): void {
     if (cyclesToRun <= 0) return;
     const targetCycles = this.cpu.cycles + cyclesToRun;
     while (this.cpu.cycles < targetCycles) {
       avrInstruction(this.cpu);
       this.cpu.tick();
+      if (shouldPause?.()) break;
     }
     // Keep RX flowing if firmware enabled RXEN after bytes were queued
     if (this.rxQueue.length > 0 && !this.usart.rxBusy) {

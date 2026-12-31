@@ -11,6 +11,9 @@ import {
   MAX_CSP_FILE_BYTES,
   MAX_MODEL_BUNDLE_BYTES,
   MAX_MODEL_FILE_BYTES,
+  MAX_SKETCH_FILE_BYTES,
+  MAX_UNCOMPRESSED_ZIP_BYTES,
+  MAX_ZIP_ENTRIES,
   ProjectManifestSchema,
   formatBytes,
   getFileExtension,
@@ -35,7 +38,7 @@ export interface ImportedProject {
 }
 
 function sanitizeFileSegment(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9._-]/g, '_');
+  return raw.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.{1,2}$/, '_');
 }
 
 /**
@@ -44,6 +47,7 @@ function sanitizeFileSegment(raw: string): string {
  * - circuit.json (instances + wires)
  * - components/<id>.json (every component definition used in the circuit)
  * - assets/<assetId>.<ext> (every binary 3D model used by those components)
+ * - sketches/<instanceId>.ino and sketches/<instanceId>/<companion filename>
  *
  * Because every used component and asset is bundled, the project opens cleanly
  * on another computer even with an empty component library.
@@ -53,6 +57,17 @@ export async function exportProjectToCsp(
 ): Promise<Uint8Array> {
   const zip = new JSZip();
   const now = new Date().toISOString();
+  const encoder = new TextEncoder();
+  let totalBytes = 0;
+
+  // Keep projects with many source tabs within the same limits used on open.
+  function addFile(name: string, content: string | Uint8Array) {
+    totalBytes += typeof content === 'string' ? encoder.encode(content).length : content.byteLength;
+    if (totalBytes > MAX_UNCOMPRESSED_ZIP_BYTES) {
+      throw new Error(`Cannot save project: contents exceed ${formatBytes(MAX_UNCOMPRESSED_ZIP_BYTES)}.`);
+    }
+    zip.file(name, content);
+  }
 
   // Collect all unique component definitions referenced by circuit instances
   const usedComponentIds = Array.from(
@@ -105,7 +120,7 @@ export async function exportProjectToCsp(
           companionMap[normalizedUri] = compAssetPath;
           if (!bundledAssetIds.has(asset.id)) {
             assetFiles.push(compAssetPath);
-            zip.file(compAssetPath, companionBytes);
+            addFile(compAssetPath, companionBytes);
           }
         }
         clonedDef.model3D.companionFiles = companionMap;
@@ -114,12 +129,12 @@ export async function exportProjectToCsp(
       if (!bundledAssetIds.has(asset.id)) {
         bundledAssetIds.add(asset.id);
         assetFiles.push(assetPath);
-        zip.file(assetPath, asset.data);
+        addFile(assetPath, asset.data);
       }
     }
 
     const compPath = `components/${sanitizeFileSegment(compId)}.json`;
-    zip.file(compPath, JSON.stringify(clonedDef, null, 2));
+    addFile(compPath, JSON.stringify(clonedDef, null, 2));
   }
 
   const manifest: ProjectManifest = {
@@ -136,22 +151,31 @@ export async function exportProjectToCsp(
   ProjectManifestSchema.parse(manifest);
   CircuitDataSchema.parse(input.circuit);
 
-  // Also bundle each Arduino instance's firmware .hex and sketch .ino as readable files
+  // circuit.json is authoritative; the readable copies keep the original .ino layout.
   for (const inst of input.circuit.instances) {
+    const id = sanitizeFileSegment(inst.id);
     if (inst.properties?.firmwareHex) {
-      const hexPath = `firmware/${sanitizeFileSegment(inst.id)}.hex`;
-      zip.file(hexPath, inst.properties.firmwareHex);
+      addFile(`firmware/${id}.hex`, inst.properties.firmwareHex);
     }
     if (inst.properties?.sketchCode !== undefined) {
-      const inoPath = `sketches/${sanitizeFileSegment(inst.id)}.ino`;
-      zip.file(inoPath, inst.properties.sketchCode);
+      addFile(`sketches/${id}.ino`, inst.properties.sketchCode);
+    }
+    for (const file of inst.properties?.sketchFiles ?? []) {
+      addFile(`sketches/${id}/${file.name}`, file.text);
     }
   }
 
-  zip.file('manifest.json', JSON.stringify(manifest, null, 2));
-  zip.file('circuit.json', JSON.stringify(input.circuit, null, 2));
+  addFile('manifest.json', JSON.stringify(manifest, null, 2));
+  addFile('circuit.json', JSON.stringify(input.circuit, null, 2));
+  if (Object.keys(zip.files).length > MAX_ZIP_ENTRIES) {
+    throw new Error(`Cannot save project: archive exceeds ${MAX_ZIP_ENTRIES} entries.`);
+  }
 
-  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+  const bytes = await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+  if (bytes.byteLength > MAX_CSP_FILE_BYTES) {
+    throw new Error(`Cannot save project: archive exceeds ${formatBytes(MAX_CSP_FILE_BYTES)}.`);
+  }
+  return bytes;
 }
 
 /**
@@ -330,6 +354,9 @@ export async function importProjectFromCsp(
       const inoPath = `sketches/${sanitizeFileSegment(inst.id)}.ino`;
       const inoBytes = entries.get(inoPath);
       if (inoBytes) {
+        if (inoBytes.byteLength > MAX_SKETCH_FILE_BYTES) {
+          throw new Error(`Sketch "${inoPath}" exceeds ${formatBytes(MAX_SKETCH_FILE_BYTES)}.`);
+        }
         inst.properties = {
           ...inst.properties,
           sketchCode: decodeUtf8(inoBytes),

@@ -16,6 +16,9 @@ export function useAvrSimulation() {
   const simulationPaused = useCircuitStore((s) => s.simulationPaused);
   const simulationResult = useCircuitStore((s) => s.simulationResult);
   const simResetNonce = useCircuitStore((s) => s.simResetNonce);
+  const debug = useCircuitStore((s) => s.simulationDebug);
+  const breakpoints = debug?.breakpoints;
+  const ideTarget = useCircuitStore((s) => s.arduinoIdeInstanceId);
 
   const applyArduinoSnapshots = useCircuitStore((s) => s.applyArduinoSnapshots);
   const appendSerialOutput = useCircuitStore((s) => s.appendSerialOutput);
@@ -24,20 +27,39 @@ export function useAvrSimulation() {
   const clientRef = useRef<AvrWorkerClient | null>(null);
   const loadedFirmwareRef = useRef<Map<string, string>>(new Map());
   const lastInputsRef = useRef<Map<string, string>>(new Map());
-  const prevActiveRef = useRef(false);
+  const active = simulationRunning || simulationPaused;
 
-  // Lazily create and dispose the worker client
   useEffect(() => {
+    if (!debug) return;
+    const target = circuit.instances.find((i) => i.id === debug.instanceId);
+    if (!target || ideTarget !== debug.instanceId || target.properties !== debug.source) {
+      useCircuitStore.getState().stopSimulation();
+    }
+  }, [debug, circuit.instances, ideTarget]);
+
+  // One worker per run, kept through pause/resume. Stop, reset and project
+  // replacement retire it, even when the next sketch has the same instance ID.
+  useEffect(() => {
+    if (!active) return;
     const loadedFirmware = loadedFirmwareRef.current;
     const lastInputs = lastInputsRef.current;
+    function currentRun() {
+      const state = useCircuitStore.getState();
+      return state.simResetNonce === simResetNonce && (state.simulationRunning || state.simulationPaused);
+    }
     const client = new AvrWorkerClient({
       onState: (snapshots) => {
-        applyArduinoSnapshots(snapshots);
+        if (currentRun()) applyArduinoSnapshots(snapshots);
       },
-      onSerial: (_instanceId, text) => {
-        appendSerialOutput(text);
+      onSerial: (instanceId, text) => {
+        if (currentRun()) appendSerialOutput(instanceId, text);
+      },
+      onDebugPause: (snapshot) => {
+        if (currentRun()) useCircuitStore.getState().pauseArduinoDebug(snapshot);
       },
       onError: (message) => {
+        if (!currentRun()) return;
+        if (useCircuitStore.getState().simulationDebug) useCircuitStore.getState().stopSimulation();
         setStatus({ type: 'error', text: `Arduino simulation error: ${message}` });
       },
     });
@@ -49,7 +71,7 @@ export function useAvrSimulation() {
       loadedFirmware.clear();
       lastInputs.clear();
     };
-  }, [applyArduinoSnapshots, appendSerialOutput, setStatus]);
+  }, [active, simResetNonce, applyArduinoSnapshots, appendSerialOutput, setStatus]);
 
   // Sync loaded .hex firmware per Arduino Uno instance
   useEffect(() => {
@@ -62,7 +84,9 @@ export function useAvrSimulation() {
       const isUno =
         def?.model3D.builtinType === 'arduino-uno' ||
         def?.id === 'builtin-arduino-uno';
-      if (isUno && inst.properties?.firmwareHex) {
+      if (debug?.instanceId === inst.id) {
+        currentFirmware.set(inst.id, debug.hex);
+      } else if (isUno && inst.properties?.firmwareHex) {
         currentFirmware.set(inst.id, inst.properties.firmwareHex);
       }
     }
@@ -84,40 +108,22 @@ export function useAvrSimulation() {
           type: 'load',
           instanceId: instId,
           hex,
+          debug: debug?.instanceId === instId ? debug.info : undefined,
           inputs: digitalInputs?.[instId],
         });
         loadedFirmwareRef.current.set(instId, hex);
       }
     }
-  }, [circuit.instances, library]);
+  }, [active, simResetNonce, circuit.instances, library, debug]);
 
-  // Sync Run / Pause / Stop lifecycle
   useEffect(() => {
-    const client = clientRef.current;
-    if (!client) return;
+    if (breakpoints) clientRef.current?.send({ type: 'breakpoints', points: breakpoints });
+  }, [breakpoints, simResetNonce]);
 
-    const isActive = simulationRunning || simulationPaused;
-    if (simulationRunning) {
-      client.send({ type: 'run' });
-    } else if (simulationPaused) {
-      client.send({ type: 'pause' });
-    } else {
-      client.send({ type: 'pause' });
-      if (prevActiveRef.current) {
-        // Transitioned from active -> stopped: reset MCU to clean initial state
-        client.send({ type: 'reset' });
-      }
-    }
-    prevActiveRef.current = isActive;
-  }, [simulationRunning, simulationPaused]);
-
-  // Explicit Reset trigger
+  // Load the current firmware before resuming a newly created worker.
   useEffect(() => {
-    if (simResetNonce === 0) return;
-    const client = clientRef.current;
-    if (!client) return;
-    client.send({ type: 'reset' });
-  }, [simResetNonce]);
+    clientRef.current?.send(simulationRunning ? { type: 'run', step: debug?.step } : { type: 'pause' });
+  }, [simulationRunning, simResetNonce, debug?.step]);
 
   // Feed DC-solved external digital inputs (e.g. switches) back into AVR GPIO ports
   useEffect(() => {

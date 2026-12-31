@@ -451,6 +451,30 @@ export function BuiltinMesh3D({
   resistanceOhm?: number;
 }) {
   switch (type) {
+    case 'breadboard':
+      return (
+        <group>
+          <mesh position={[0, 1.6, 0]} castShadow receiveShadow>
+            <boxGeometry args={[52, 3.2, 52]} />
+            <meshStandardMaterial color="#bdc5d1" />
+          </mesh>
+          {[-1, 1].map((side) => (
+            <group key={side}>
+              <mesh position={[0, 3.6, side * 14]} receiveShadow>
+                <boxGeometry args={[52, 0.8, 24]} />
+                <meshStandardMaterial color="#e3e8ee" />
+              </mesh>
+              {['#2480d6', '#d3494d'].map((color, i) => (
+                <mesh key={color} position={[0, 4.025, side * (i ? 23.4 : 17.3)]}>
+                  <boxGeometry args={[45, 0.05, 0.6]} />
+                  <meshStandardMaterial color={color} />
+                </mesh>
+              ))}
+            </group>
+          ))}
+        </group>
+      );
+
     case 'arduino-uno':
       return <ArduinoUnoMesh3D simResult={simResult} />;
 

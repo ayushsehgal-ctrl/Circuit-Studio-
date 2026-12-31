@@ -1,3 +1,5 @@
+import type { SketchFile } from '../../shared/arduinoSketch.mjs';
+
 export type PinType =
   | 'power'
   | 'ground'
@@ -18,6 +20,7 @@ export type ComponentCategory =
   | 'custom';
 
 export type BuiltinComponentType =
+  | 'breadboard'
   | 'arduino-uno'
   | 'led'
   | 'resistor'
@@ -42,7 +45,7 @@ export interface PinDefinition {
   id: string;
   name: string;
   type: PinType;
-  /** Local position in 2D schematic view (mm from component center) */
+  /** Physical layout (mm from component center). Schematic pads are projected by pin ID. */
   position2D: Vec2;
   /** Local position in 3D view (mm from component origin; x=right, y=up, z=depth) */
   position3D: Vec3;
@@ -140,6 +143,8 @@ export interface ComponentInstanceProperties {
   sketchCode?: string;
   /** Display filename for the sketch (e.g. "Blink.ino") */
   sketchFileName?: string;
+  /** Additional source tabs, in display order. The main .ino stays in the legacy fields. */
+  sketchFiles?: SketchFile[];
   /** Selected board FQBN (e.g. "arduino:avr:uno") */
   boardFqbn?: string;
 }
@@ -171,9 +176,25 @@ export interface Wire {
   waypoints?: Vec2[];
 }
 
+/** A label follows its pin, or the stable wire ID through reconnections. */
+export type NetTarget = PinRef | { wireId: string };
+
+export interface NetLabel {
+  name: string;
+  target: NetTarget;
+}
+
+/** Indexed signals NAME[0] through NAME[width - 1] are separate electrical nets. */
+export interface SignalBus {
+  name: string;
+  width: number;
+}
+
 export interface CircuitData {
   instances: ComponentInstance[];
   wires: Wire[];
+  netLabels?: NetLabel[];
+  buses?: SignalBus[];
   /** Monotonic counter for stable wire numbering across deletes & undo/redo */
   nextWireNumber?: number;
 }
@@ -191,3 +212,4 @@ export interface ProjectManifest {
 
 export type EditorTool = 'select' | 'wire';
 export type ViewMode = 'split' | '2d' | '3d';
+export type DrawingMode = 'breadboard' | 'schematic';

@@ -1,4 +1,5 @@
 import type { ComponentDefinition } from '../types/circuit';
+import { BREADBOARD } from './breadboard';
 
 const ARDUINO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-34.3 -26.65 68.6 53.3" width="68.6" height="53.3">
   <!-- Arduino Uno R3 PCB outline with iconic right-edge notches -->
@@ -88,6 +89,7 @@ const SWITCH_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-13 -7 26 1
 </svg>`;
 
 export const BUILTIN_COMPONENTS: ComponentDefinition[] = [
+  BREADBOARD,
   {
     schemaVersion: '1.0.0',
     id: 'builtin-arduino-uno',

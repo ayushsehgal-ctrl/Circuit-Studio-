@@ -1,3 +1,5 @@
+import type { AvrDebugInfo, AvrPause, DebugStep, SourceLine } from './avrDebugger';
+
 export type AvrPortName = 'B' | 'C' | 'D';
 
 export interface ArduinoPinMapping {
@@ -66,11 +68,13 @@ export type AvrWorkerCommand =
       type: 'load';
       instanceId: string;
       hex: string;
+      debug?: AvrDebugInfo;
       /** Initial external digital input states (pinId -> high) */
       inputs?: Record<string, boolean>;
     }
   | { type: 'unload'; instanceId: string }
-  | { type: 'run' }
+  | { type: 'run'; step?: DebugStep }
+  | { type: 'breakpoints'; points: SourceLine[] }
   | { type: 'pause' }
   | { type: 'reset'; instanceId?: string }
   | { type: 'setInputs'; instanceId: string; inputs: Record<string, boolean> }
@@ -81,6 +85,7 @@ export type AvrWorkerCommand =
  * Messages sent from AVR Simulation Worker -> Main Thread.
  */
 export type AvrWorkerEvent =
+  | { type: 'debug-pause'; snapshot: AvrPause }
   | {
       type: 'state';
       snapshots: Record<string, ArduinoPinSnapshot>;

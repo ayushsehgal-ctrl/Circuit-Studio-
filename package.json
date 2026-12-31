@@ -26,6 +26,7 @@
     "files": [
       "dist/**/*",
       "electron/**/*",
+      "shared/*.mjs",
       "build/icon.ico",
       "package.json"
     ],
@@ -71,6 +72,7 @@
     "@monaco-editor/react": "^4.7.0",
     "@react-three/drei": "^10.7.9",
     "@react-three/fiber": "^9.8.2",
+    "@wasm-fmt/clang-format": "^23.1.8",
     "avr8js": "^0.21.2",
     "idb": "^8.0.4",
     "jszip": "^3.10.2",

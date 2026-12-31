@@ -4,6 +4,14 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { sketchFilesError } = require('../shared/arduinoSketch.mjs');
+const { checkFqbn } = require('../shared/arduinoBoard.mjs');
+const { avrDebugFlags, readAvrDebugInfo } = require('./avrDebug.cjs');
+const { createHardwareDebugger, checkDebugTools } = require('./hardwareDebugger.cjs');
+const { createSerialMonitor } = require('./serialMonitor.cjs');
+const { boardIndexes } = require('./boardIndexes.cjs');
+const { stageLibraryZip } = require('./libraryZip.cjs');
+const { readSketchFolder, writeSketchFolder, exportBinaries } = require('./sketchFiles.cjs');
 
 /**
  * Resolves the bundled arduino-cli binary path in both packaged Electron builds
@@ -54,7 +62,7 @@ function parseCompilerDiagnostics(rawOutput) {
 
     const m = regex.exec(trimmed);
     if (m) {
-      file = path.basename(m[1].trim());
+      file = path.win32.basename(m[1].trim());
       line = Math.max(1, Number.parseInt(m[2], 10) || 1);
       column = Math.max(1, Number.parseInt(m[3], 10) || 1);
       sevRaw = m[4].toLowerCase();
@@ -62,7 +70,7 @@ function parseCompilerDiagnostics(rawOutput) {
     } else {
       const m2 = regexNoCol.exec(trimmed);
       if (!m2) continue;
-      file = path.basename(m2[1].trim());
+      file = path.win32.basename(m2[1].trim());
       line = Math.max(1, Number.parseInt(m2[2], 10) || 1);
       column = 1;
       sevRaw = m2[3].toLowerCase();
@@ -83,13 +91,19 @@ function sanitizeSketchBaseName(name) {
   const raw = String(name || 'Sketch').replace(/\.ino$/i, '');
   const clean = raw.replace(/[^a-zA-Z0-9_]/g, '_').replace(/^_+/, '');
   if (!clean) return 'Sketch';
-  return /^[0-9]/.test(clean) ? `S_${clean}` : clean.slice(0, 48);
+  return (/^[0-9]/.test(clean) ? `S_${clean}` : clean).slice(0, 48);
 }
 
 function createArduinoCliService(app) {
-  let monitorProc = null;
-  let monitorPort = null;
+  if (process.type !== 'browser') {
+    throw new Error('Arduino CLI is available only in the Electron main process.');
+  }
+  const monitor = createSerialMonitor(spawnCli);
   let avrInstallPromise = null;
+  let activeBuild = null;
+  let debuggerSession = null;
+  let nextSessionId = 0;
+  const indexes = boardIndexes(getArduinoDataDir(app));
 
   function cliPath() {
     return resolveArduinoCliPath(app);
@@ -99,28 +113,32 @@ function createArduinoCliService(app) {
     return getArduinoDataDir(app);
   }
 
-  function runCli(args, { onOutput, timeoutMs = 300000 } = {}) {
+  function spawnCli(args, { localLibrary = false, debugHome } = {}) {
     const bin = cliPath();
     if (!fs.existsSync(bin)) {
-      return Promise.reject(
-        new Error(`Bundled arduino-cli binary not found at "${bin}".`)
-      );
+      throw new Error(`Bundled arduino-cli binary not found at "${bin}".`);
     }
 
     const dir = configDir();
-    const fullArgs = ['--config-dir', dir, '--no-color', ...args];
+    const fullArgs = ['--config-dir', dir, '--no-color', ...indexes.args(), ...args];
+    return spawn(bin, fullArgs, {
+      windowsHide: true,
+      cwd: debugHome,
+      env: {
+        ...process.env,
+        ...(debugHome && { HOME: debugHome }),
+        ARDUINO_DIRECTORIES_DATA: path.join(dir, 'data'),
+        ARDUINO_DIRECTORIES_DOWNLOADS: path.join(dir, 'staging'),
+        ARDUINO_DIRECTORIES_USER: path.join(dir, 'user'),
+        // Scope local ZIP support to this single native file-picker operation.
+        ARDUINO_LIBRARY_ENABLE_UNSAFE_INSTALL: String(localLibrary),
+      },
+    });
+  }
 
+  function runCli(args, { onOutput, timeoutMs = 300000, localLibrary = false } = {}) {
     return new Promise((resolve, reject) => {
-      const child = spawn(bin, fullArgs, {
-        windowsHide: true,
-        env: {
-          ...process.env,
-          ARDUINO_DIRECTORIES_DATA: path.join(dir, 'data'),
-          ARDUINO_DIRECTORIES_DOWNLOADS: path.join(dir, 'staging'),
-          ARDUINO_DIRECTORIES_USER: path.join(dir, 'user'),
-        },
-      });
-
+      const child = spawnCli(args, { localLibrary });
       let stdout = '';
       let stderr = '';
       let settled = false;
@@ -137,14 +155,12 @@ function createArduinoCliService(app) {
         }
       }, timeoutMs);
 
-      child.stdout.on('data', (chunk) => {
-        const text = chunk.toString('utf8');
+      child.stdout.setEncoding('utf8').on('data', (text) => {
         stdout += text;
         if (onOutput) onOutput(text);
       });
 
-      child.stderr.on('data', (chunk) => {
-        const text = chunk.toString('utf8');
+      child.stderr.setEncoding('utf8').on('data', (text) => {
         stderr += text;
         if (onOutput) onOutput(text);
       });
@@ -170,7 +186,7 @@ function createArduinoCliService(app) {
   }
 
   async function runCliJson(args, opts = {}) {
-    const res = await runCli([...args, '--json'], opts);
+    const res = await runCli(['--json', ...args], opts);
     let json = null;
     try {
       json = JSON.parse(res.stdout);
@@ -237,7 +253,7 @@ function createArduinoCliService(app) {
         };
       }
 
-      emit(`Installing ${coreId} core (AVR toolchain & libraries)...\n`);
+      emit(`Installing ${coreId} toolchain and libraries...\n`);
       const inst = await runCli(['core', 'install', coreId], {
         onOutput: (t) => emit(t),
         timeoutMs: 360000,
@@ -320,10 +336,119 @@ function createArduinoCliService(app) {
     return mapped;
   }
 
-  async function compileSketch({ code, sketchName, fqbn = 'arduino:avr:uno' }, onProgress) {
-    const parts = String(fqbn).split(':');
-    const coreId = parts.length >= 2 ? `${parts[0]}:${parts[1]}` : 'arduino:avr';
+  async function boardDetails(fqbn) {
+    checkFqbn(fqbn);
+    const { json, stderr, exitCode } = await runCliJson(
+      ['board', 'details', '--fqbn', fqbn, '--list-programmers'], { timeoutMs: 20000 }
+    );
+    if (exitCode || !json?.fqbn) {
+      throw new Error(json?.error || stderr || 'Install this board package in Boards Manager to see its settings.');
+    }
+    return {
+      name: json.name,
+      version: json.version,
+      options: (json.config_options ?? []).map((item) => ({
+        key: item.option,
+        label: item.option_label || item.option,
+        values: item.values.map((v) => ({ id: v.value, label: v.value_label || v.value })),
+        defaultValue: (item.values.find((v) => v.selected) ?? item.values[0])?.value,
+      })),
+      programmers: (json.programmers ?? []).map(({ id, name }) => ({ id, name })),
+    };
+  }
+
+  async function checkProgrammer(fqbn, programmer) {
+    if (!programmer || typeof programmer !== 'string') throw new Error('Select a programmer in Board tools.');
+    const details = await boardDetails(fqbn);
+    if (!details.programmers.some(({ id }) => id === programmer)) {
+      throw new Error(`This programmer is unavailable for ${details.name}. Refresh the board list.`);
+    }
+  }
+
+  function deviceArgs({ port, programmer }) {
+    return [...(port ? ['--port', port] : []), ...(programmer ? ['--programmer', programmer] : [])];
+  }
+
+  async function debugCheck({ fqbn, port = '', programmer }) {
+    checkFqbn(fqbn);
+    if (typeof port !== 'string') throw new Error('Invalid debugger port.');
+    if (programmer) await checkProgrammer(fqbn, programmer);
+    const { json, stderr, exitCode } = await runCliJson([
+      'debug', 'check', '--fqbn', fqbn, ...deviceArgs({ port, programmer }),
+    ], { timeoutMs: 20000 });
+    if (exitCode || typeof json?.debugging_supported !== 'boolean') {
+      throw new Error(json?.error || stderr || 'Unable to check hardware debugger support.');
+    }
+    return json.debugging_supported;
+  }
+
+  async function debugControl(id, action, points) {
+    if (!debuggerSession || debuggerSession.id !== id) {
+      if (action === 'stop') return;
+      throw new Error('This debugger session has ended.');
+    }
+    return debuggerSession.control(action, points);
+  }
+
+  // An IDE can close while core installation or compilation is in progress.
+  // Discard later output and never begin a pending upload after that point.
+  // Let an in-progress flash finish rather than interrupting a device write.
+  function cancelBuild() {
+    activeBuild?.abort();
+  }
+
+  async function withBuild(onProgress, run) {
+    if (debuggerSession) throw new Error('Stop hardware debugging before building another sketch.');
+    cancelBuild();
+    const build = new AbortController();
+    activeBuild = build;
+    try {
+      return await run((chunk) => {
+        if (!build.signal.aborted) onProgress?.(chunk);
+      }, build.signal);
+    } catch (err) {
+      if (!build.signal.aborted) throw err;
+      return { ok: false, hex: null, stdout: '', stderr: '', diagnostics: [], summary: 'Build cancelled.' };
+    } finally {
+      if (activeBuild === build) activeBuild = null;
+    }
+  }
+
+  function buildSketch(args, onProgress, destination = {}) {
+    return withBuild(onProgress, (emit, signal) => stageAndBuild(args, emit, destination, signal));
+  }
+
+  async function stageAndBuild(
+    { code, sketchName = 'Sketch.ino', sketchFiles = [], fqbn = 'arduino:avr:uno', warnings = 'none', verbose },
+    onProgress,
+    { device, chooseExportFolder, debugSimulator, onDebugEvent },
+    signal
+  ) {
+    if (!Array.isArray(sketchFiles)) throw new Error('Invalid sketch files.');
+    if (!['none', 'default', 'more', 'all'].includes(warnings)) throw new Error('Invalid compiler warning level.');
+    const verbosity = verbose === true ? ['--verbose'] : [];
+    const files = [{ name: sketchName, text: code }, ...sketchFiles];
+    // Single-file projects historically allowed spaces and other display-only characters.
+    if (files.length === 1 && typeof sketchName === 'string' && !/[\\/]/.test(sketchName)
+        && sketchFilesError([{ name: sketchName, text: '' }])) {
+      files[0].name = `${sanitizeSketchBaseName(sketchName)}.ino`;
+    }
+    const error = sketchFilesError(files);
+    if (error) throw new Error(error);
+    checkFqbn(fqbn);
+    if (debugSimulator && fqbn !== 'arduino:avr:uno') throw new Error('Select Arduino Uno to debug in the simulator.');
+    if (onDebugEvent) {
+      if (!await debugCheck({ fqbn, ...device })) {
+        throw new Error('Hardware debugging is unavailable for this board and programmer.');
+      }
+      signal.throwIfAborted();
+    } else if (device?.programmer) {
+      await checkProgrammer(fqbn, device.programmer);
+      signal.throwIfAborted();
+    }
+    const coreId = fqbn.split(':', 2).join(':');
     const coreRes = await ensureCoreInstalled(coreId, onProgress);
+    signal.throwIfAborted();
     if (!coreRes.ok) {
       return {
         ok: false,
@@ -335,31 +460,35 @@ function createArduinoCliService(app) {
       };
     }
 
-    const baseName = sanitizeSketchBaseName(sketchName);
     const tempRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'cs-ino-'));
-    const sketchDir = path.join(tempRoot, baseName);
-    const buildDir = path.join(tempRoot, 'build');
-    const inoFile = path.join(sketchDir, `${baseName}.ino`);
+    const buildDir = path.join(tempRoot, '.build');
+    const cleanUp = () => fs.promises.rm(tempRoot, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+    let attached = false;
 
     try {
-      await fs.promises.mkdir(sketchDir, { recursive: true });
-      await fs.promises.mkdir(buildDir, { recursive: true });
-      await fs.promises.writeFile(inoFile, String(code ?? ''), 'utf8');
+      const sketchDir = await writeSketchFolder(tempRoot, files);
+      await fs.promises.mkdir(buildDir);
 
-      if (onProgress) {
-        onProgress(`Compiling ${baseName}.ino for ${fqbn}...\n`);
-      }
+      signal.throwIfAborted();
+      onProgress(`Compiling ${sketchName} for ${fqbn}...\n`);
 
       const res = await runCli(
-        ['compile', '--fqbn', fqbn, '--output-dir', buildDir, sketchDir],
+        ['compile', '--fqbn', fqbn, '--warnings', warnings, ...verbosity,
+          ...(debugSimulator ? avrDebugFlags : onDebugEvent ? ['--optimize-for-debug'] : []), '--output-dir', buildDir, sketchDir],
         {
           onOutput: onProgress,
           timeoutMs: 180000,
         }
       );
 
+      signal.throwIfAborted();
       const combined = `${res.stdout}\n${res.stderr}`.trim();
       const diagnostics = parseCompilerDiagnostics(combined);
+      for (const diagnostic of diagnostics) {
+        if (diagnostic.file === files[0].name || diagnostic.file === `${files[0].name}.cpp`) {
+          diagnostic.file = sketchName;
+        }
+      }
 
       if (res.exitCode !== 0) {
         return {
@@ -375,6 +504,18 @@ function createArduinoCliService(app) {
         };
       }
 
+      if (chooseExportFolder) {
+        const parent = await chooseExportFolder();
+        signal.throwIfAborted();
+        let summary = 'Binary export cancelled.';
+        if (parent) {
+          const { folder, count } = await exportBinaries(buildDir, parent, files[0].name);
+          summary = `Exported ${count} firmware file(s) to “${folder}”.`;
+        }
+        onProgress(`${summary}\n`);
+        return { ok: true, hex: null, stdout: res.stdout, stderr: res.stderr, diagnostics, summary };
+      }
+
       // Locate generated .hex (prefer standard .ino.hex over .with_bootloader.hex)
       let hex = null;
       const outFiles = await fs.promises.readdir(buildDir);
@@ -387,6 +528,75 @@ function createArduinoCliService(app) {
         hex = await fs.promises.readFile(path.join(buildDir, primaryHex), 'utf8');
       }
 
+      signal.throwIfAborted();
+      if (debugSimulator) {
+        if (!hex) throw new Error('The Uno build did not produce Intel HEX.');
+        const { json } = await runCliJson(['board', 'details', '--fqbn', fqbn]);
+        signal.throwIfAborted();
+        const debug = await readAvrDebugInfo(configDir(), json, buildDir, sketchDir, files, sketchName);
+        signal.throwIfAborted();
+        return { ok: true, hex, stdout: res.stdout, stderr: res.stderr, diagnostics, debug,
+          summary: `Debug build ready for ${sketchName}.` };
+      }
+      if (device) {
+        const targetArgs = ['--fqbn', fqbn, ...deviceArgs(device)];
+        const inputArgs = ['--input-dir', buildDir, sketchDir];
+        // Check that this core can actually launch the debugger before writing the board.
+        if (onDebugEvent) {
+          const info = await runCliJson(['debug', '--info', ...targetArgs, ...inputArgs], { timeoutMs: 20000 });
+          if (info.exitCode) throw new Error(info.json?.error || info.stderr || 'Unable to read debug configuration.');
+          checkDebugTools(info.json, buildDir);
+          // GDB must enter async mode *before* the CLI attaches to the probe.
+          // Give only this child a private home with a fixed startup script.
+          await fs.promises.writeFile(path.join(tempRoot, '.gdbinit'), 'set mi-async on\nset confirm off\n', { flag: 'wx' });
+          signal.throwIfAborted();
+        }
+        await monitor.stop(device.port);
+        signal.throwIfAborted();
+        const target = device.programmer ? `${device.port || 'USB'} via ${device.programmer}` : device.port;
+        onProgress(`Uploading ${sketchName} to ${target}...\n`);
+        const upload = await runCli(
+          ['upload', ...targetArgs, '--verify', ...verbosity, ...inputArgs],
+          { onOutput: onProgress, timeoutMs: 120000 }
+        );
+        const ok = upload.exitCode === 0;
+        if (ok && onDebugEvent) {
+          signal.throwIfAborted();
+          onProgress(`Upload verified. Connecting debugger to ${target}...\n`);
+          const session = createHardwareDebugger({
+            child: spawnCli(['debug', ...targetArgs, '--interpreter', 'mi2', ...inputArgs], { debugHome: tempRoot }),
+            id: ++nextSessionId, files, sketchName, onOutput: onProgress, onEvent: onDebugEvent,
+            onClose: () => {
+              if (debuggerSession === session) debuggerSession = null;
+              void cleanUp();
+            },
+          });
+          debuggerSession = session;
+          // GDB needs the original staged sources and ELF until the child exits.
+          attached = true;
+          signal.addEventListener('abort', session.stop, { once: true });
+          try {
+            const hardwareDebug = await session.start();
+            signal.throwIfAborted();
+            return { ok, hex: null, stdout: res.stdout, stderr: res.stderr, diagnostics, hardwareDebug,
+              summary: `Hardware debugger connected to ${target}.` };
+          } catch (error) {
+            session.stop();
+            throw new Error(`Upload verified, but the debugger could not connect: ${error.message}`);
+          } finally {
+            signal.removeEventListener('abort', session.stop);
+          }
+        }
+        return {
+          ok,
+          hex,
+          stdout: `${res.stdout}\n${upload.stdout}`.trim(),
+          stderr: `${res.stderr}\n${upload.stderr}`.trim(),
+          diagnostics,
+          summary: ok ? `Uploaded ${sketchName} to ${target}.` : `Upload to ${target} failed.`,
+        };
+      }
+
       return {
         ok: true,
         hex,
@@ -394,19 +604,26 @@ function createArduinoCliService(app) {
         stderr: res.stderr,
         diagnostics,
         summary: hex
-          ? `Compiled ${baseName}.ino successfully.`
-          : `Compiled ${baseName}.ino (no .hex artifact generated for ${fqbn}).`,
+          ? `Compiled ${sketchName} successfully.`
+          : `Compiled ${sketchName} (no .hex artifact generated for ${fqbn}).`,
       };
     } finally {
-      await fs.promises.rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+      if (!attached) await cleanUp();
     }
   }
 
-  async function uploadSketch(
-    { code, sketchName, fqbn = 'arduino:avr:uno', port },
-    onProgress
-  ) {
-    if (!port || typeof port !== 'string') {
+  // Only the explicit upload IPC handler can supply a device to the build step.
+  function compileSketch(args, onProgress) {
+    return buildSketch(args, onProgress);
+  }
+
+  function exportSketch(args, onProgress, chooseExportFolder) {
+    return buildSketch(args, onProgress, { chooseExportFolder });
+  }
+
+  async function uploadSketch(args, onProgress, onDebugEvent) {
+    const port = typeof args.port === 'string' ? args.port.trim() : '';
+    if (!port && !(args.programmer && args.directUsb === true)) {
       return {
         ok: false,
         hex: null,
@@ -417,172 +634,37 @@ function createArduinoCliService(app) {
       };
     }
 
-    // Release active serial monitor on the target port so avrdude can open it
-    if (monitorProc && (!monitorPort || monitorPort === port)) {
-      stopSerialMonitor();
-    }
-
-    const parts = String(fqbn).split(':');
-    const coreId = parts.length >= 2 ? `${parts[0]}:${parts[1]}` : 'arduino:avr';
-    const coreRes = await ensureCoreInstalled(coreId, onProgress);
-    if (!coreRes.ok) {
-      return {
-        ok: false,
-        hex: null,
-        stdout: coreRes.log,
-        stderr: coreRes.error || `Failed to install ${coreId}.`,
-        diagnostics: [],
-        summary: `Core setup failed (${coreId}).`,
-      };
-    }
-
-    const baseName = sanitizeSketchBaseName(sketchName);
-    const tempRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'cs-ino-up-'));
-    const sketchDir = path.join(tempRoot, baseName);
-    const buildDir = path.join(tempRoot, 'build');
-    const inoFile = path.join(sketchDir, `${baseName}.ino`);
-
-    try {
-      await fs.promises.mkdir(sketchDir, { recursive: true });
-      await fs.promises.mkdir(buildDir, { recursive: true });
-      await fs.promises.writeFile(inoFile, String(code ?? ''), 'utf8');
-
-      if (onProgress) {
-        onProgress(`Compiling & uploading ${baseName}.ino to ${fqbn} on ${port}...\n`);
-      }
-
-      const compileRes = await runCli(
-        ['compile', '--fqbn', fqbn, '--output-dir', buildDir, sketchDir],
-        { onOutput: onProgress, timeoutMs: 180000 }
-      );
-
-      const compileCombined = `${compileRes.stdout}\n${compileRes.stderr}`.trim();
-      const diagnostics = parseCompilerDiagnostics(compileCombined);
-      if (compileRes.exitCode !== 0) {
-        return {
-          ok: false,
-          hex: null,
-          stdout: compileRes.stdout,
-          stderr: compileRes.stderr,
-          diagnostics,
-          summary: 'Compilation failed before upload.',
-        };
-      }
-
-      let hex = null;
-      const outFiles = await fs.promises.readdir(buildDir);
-      const primaryHex =
-        outFiles.find((f) => f.endsWith('.ino.hex')) ||
-        outFiles.find((f) => f.endsWith('.hex') && !f.includes('bootloader')) ||
-        outFiles.find((f) => f.endsWith('.hex'));
-      if (primaryHex) {
-        hex = await fs.promises.readFile(path.join(buildDir, primaryHex), 'utf8');
-      }
-
-      const uploadRes = await runCli(
-        ['upload', '--fqbn', fqbn, '--port', port, '--input-dir', buildDir],
-        { onOutput: onProgress, timeoutMs: 120000 }
-      );
-
-      const ok = uploadRes.exitCode === 0;
-      return {
-        ok,
-        hex,
-        stdout: `${compileRes.stdout}\n${uploadRes.stdout}`.trim(),
-        stderr: `${compileRes.stderr}\n${uploadRes.stderr}`.trim(),
-        diagnostics,
-        summary: ok
-          ? `Uploaded ${baseName}.ino to ${port}.`
-          : `Upload to ${port} failed.`,
-      };
-    } finally {
-      await fs.promises.rm(tempRoot, { recursive: true, force: true }).catch(() => {});
-    }
+    return buildSketch(args, onProgress, {
+      device: { port, programmer: args.programmer },
+      onDebugEvent: args.debug === true ? (onDebugEvent ?? (() => {})) : undefined,
+    });
   }
 
-  function startSerialMonitor({ port, baud = 9600, fqbn }, { onData, onClosed }) {
-    stopSerialMonitor();
-    if (!port) {
-      throw new Error('Select a serial port to open Serial Monitor.');
-    }
-    const bin = cliPath();
-    if (!fs.existsSync(bin)) {
-      throw new Error('Bundled arduino-cli binary not found.');
-    }
-
-    const dir = configDir();
-    const args = [
-      '--config-dir',
-      dir,
-      '--no-color',
-      'monitor',
-      '-p',
-      port,
-      '-c',
-      `baudrate=${Number(baud) || 9600}`,
-      '-q',
-    ];
-    if (fqbn) {
-      args.push('-b', fqbn);
-    }
-
-    const child = spawn(bin, args, {
-      windowsHide: true,
-      env: {
-        ...process.env,
-        ARDUINO_DIRECTORIES_DATA: path.join(dir, 'data'),
-        ARDUINO_DIRECTORIES_DOWNLOADS: path.join(dir, 'staging'),
-        ARDUINO_DIRECTORIES_USER: path.join(dir, 'user'),
-      },
+  function burnBootloader({ fqbn, port, programmer, directUsb, verbose }, onProgress) {
+    return withBuild(onProgress, async (emit, signal) => {
+      if (typeof port !== 'string' || (!port.trim() && directUsb !== true)) throw new Error('No serial port selected.');
+      await checkProgrammer(fqbn, programmer);
+      signal.throwIfAborted();
+      await monitor.stop(port.trim());
+      signal.throwIfAborted();
+      emit(`Burning bootloader for ${fqbn} via ${programmer}...\n`);
+      const res = await runCli([
+        'burn-bootloader', '--fqbn', fqbn, ...deviceArgs({ port: port.trim(), programmer }),
+        '--verify', ...(verbose === true ? ['--verbose'] : []),
+      ], { onOutput: emit, timeoutMs: 120000 });
+      return { ok: res.exitCode === 0, output: `${res.stdout}\n${res.stderr}`.trim() };
     });
-
-    monitorProc = child;
-    monitorPort = port;
-
-    child.stdout.on('data', (chunk) => {
-      if (onData) onData(chunk.toString('utf8'));
-    });
-    child.stderr.on('data', (chunk) => {
-      if (onData) onData(chunk.toString('utf8'));
-    });
-    child.on('close', (code) => {
-      if (monitorProc === child) {
-        monitorProc = null;
-        monitorPort = null;
-      }
-      if (onClosed) onClosed(code ?? 0);
-    });
-    child.on('error', (err) => {
-      if (monitorProc === child) {
-        monitorProc = null;
-        monitorPort = null;
-      }
-      if (onData) onData(`\n[Serial Monitor error: ${err.message}]\n`);
-      if (onClosed) onClosed(1);
-    });
-
-    return { ok: true, port, baud: Number(baud) || 9600 };
   }
 
-  function sendSerialMonitor(text) {
-    if (!monitorProc || !monitorProc.stdin || monitorProc.killed) {
-      return { ok: false };
-    }
-    monitorProc.stdin.write(String(text));
-    return { ok: true };
+  function startSerialMonitor(args, callbacks) {
+    if (debuggerSession) throw new Error('Stop hardware debugging before opening Serial Monitor.');
+    if (activeBuild) throw new Error('Wait for the build to finish before opening Serial Monitor.');
+    return monitor.start(args, callbacks);
   }
 
-  function stopSerialMonitor() {
-    if (monitorProc) {
-      try {
-        monitorProc.kill();
-      } catch {
-        // ignore
-      }
-      monitorProc = null;
-      monitorPort = null;
-    }
-    return { ok: true };
+  async function updateIndex(kind, onProgress) {
+    const res = await runCli([kind, 'update-index'], { onOutput: onProgress, timeoutMs: 180000 });
+    return { ok: res.exitCode === 0, output: `${res.stdout}\n${res.stderr}`.trim() };
   }
 
   async function libList() {
@@ -602,10 +684,47 @@ function createArduinoCliService(app) {
     }).filter((l) => l.name);
   }
 
+  async function installedExamples(fqbn) {
+    checkFqbn(fqbn);
+    const { json, stderr, exitCode } = await runCliJson(['lib', 'examples', '--fqbn', fqbn], { timeoutMs: 30000 });
+    if (exitCode || !json) throw new Error(json?.error || stderr || 'Unable to list installed library examples.');
+    const entries = new Map();
+    for (const { library, examples } of json.examples ?? []) {
+      if (!library?.install_dir || !library.name) continue;
+      const base = path.join(library.install_dir, 'examples');
+      for (const folder of examples ?? []) {
+        const name = path.relative(base, folder).split(path.sep).join('/');
+        if (!name || name.startsWith('..') || path.isAbsolute(name)) continue;
+        const id = `${library.name}/${name}`;
+        entries.set(id, { id, name, library: library.name, folder });
+      }
+    }
+    return entries;
+  }
+
+  async function libExamples(fqbn) {
+    const entries = await installedExamples(fqbn);
+    return Array.from(entries.values(), ({ id, name, library }) => ({ id, name, library }))
+      .sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  async function openLibraryExample(fqbn, id) {
+    // Resolve an opaque choice against a fresh CLI list, never a renderer-supplied path.
+    const example = (await installedExamples(fqbn)).get(id);
+    if (!example) throw new Error('This example is no longer installed. Reopen the examples list.');
+    const folder = await fs.promises.realpath(example.folder);
+    const root = await fs.promises.realpath(configDir());
+    const roots = [path.join(root, 'data', 'packages'), path.join(root, 'user', 'libraries')];
+    if (!roots.some((dir) => folder.startsWith(dir + path.sep))) {
+      throw new Error('This example is outside the Arduino library folders.');
+    }
+    return readSketchFolder(folder);
+  }
+
   async function libSearch(query) {
     const args = ['lib', 'search'];
     if (query && String(query).trim()) {
-      args.push(String(query).trim());
+      args.push('--', String(query).trim());
     }
     const { json, stderr } = await runCliJson(args, { timeoutMs: 60000 });
     const libs = Array.isArray(json?.libraries) ? json.libraries : [];
@@ -621,12 +740,12 @@ function createArduinoCliService(app) {
         sentence: lib.latest?.sentence || '',
         installed: installedMap.has(lib.name),
       })),
-      error: libs.length === 0 && stderr ? stderr.trim() : '',
+      error: json?.error || (libs.length === 0 && stderr ? stderr.trim() : ''),
     };
   }
 
   async function libInstall(name, onProgress) {
-    const res = await runCli(['lib', 'install', String(name)], {
+    const res = await runCli(['lib', 'install', '--', String(name)], {
       onOutput: onProgress,
       timeoutMs: 180000,
     });
@@ -636,8 +755,22 @@ function createArduinoCliService(app) {
     };
   }
 
+  async function libInstallZip(source, onProgress) {
+    const temp = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'cs-lib-'));
+    try {
+      const staged = path.join(temp, 'library.zip');
+      await stageLibraryZip(source, staged);
+      const result = await runCli(['lib', 'install', '--zip-path', '--no-overwrite', staged], {
+        onOutput: onProgress, timeoutMs: 180000, localLibrary: true,
+      });
+      return { ok: result.exitCode === 0, output: `${result.stdout}\n${result.stderr}`.trim() };
+    } finally {
+      await fs.promises.rm(temp, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
   async function libUninstall(name, onProgress) {
-    const res = await runCli(['lib', 'uninstall', String(name)], {
+    const res = await runCli(['lib', 'uninstall', '--', String(name)], {
       onOutput: onProgress,
       timeoutMs: 60000,
     });
@@ -650,7 +783,7 @@ function createArduinoCliService(app) {
   async function coreSearch(query) {
     const args = ['core', 'search'];
     if (query && String(query).trim()) {
-      args.push(String(query).trim());
+      args.push('--', String(query).trim());
     }
     const { json, stderr } = await runCliJson(args, { timeoutMs: 60000 });
     const platforms = Array.isArray(json?.platforms)
@@ -674,7 +807,7 @@ function createArduinoCliService(app) {
           installed: Boolean(installedMap.get(p.id)),
         };
       }),
-      error: platforms.length === 0 && stderr ? stderr.trim() : '',
+      error: json?.error || (platforms.length === 0 && stderr ? stderr.trim() : ''),
     };
   }
 
@@ -682,7 +815,7 @@ function createArduinoCliService(app) {
     await runCli(['core', 'update-index'], { onOutput: onProgress, timeoutMs: 180000 }).catch(
       () => {}
     );
-    const res = await runCli(['core', 'install', String(id)], {
+    const res = await runCli(['core', 'install', '--', String(id)], {
       onOutput: onProgress,
       timeoutMs: 360000,
     });
@@ -693,7 +826,7 @@ function createArduinoCliService(app) {
   }
 
   async function coreUninstall(id, onProgress) {
-    const res = await runCli(['core', 'uninstall', String(id)], {
+    const res = await runCli(['core', 'uninstall', '--', String(id)], {
       onOutput: onProgress,
       timeoutMs: 120000,
     });
@@ -709,14 +842,29 @@ function createArduinoCliService(app) {
     listInstalledCores,
     listPorts,
     listBoards,
+    boardDetails,
+    debugCheck,
+    debugControl,
+    stopDebugger: () => debuggerSession?.stop(),
     compileSketch,
+    debugSimulator: (args, onProgress) => buildSketch(args, onProgress, { debugSimulator: true }),
+    exportSketch,
     uploadSketch,
+    burnBootloader,
+    cancelBuild,
     startSerialMonitor,
-    sendSerialMonitor,
-    stopSerialMonitor,
+    sendSerialMonitor: monitor.send,
+    stopSerialMonitor: monitor.stop,
+    getBoardUrls: indexes.list,
+    setBoardUrls: indexes.save,
+    coreUpdateIndex: (onProgress) => updateIndex('core', onProgress),
+    libUpdateIndex: (onProgress) => updateIndex('lib', onProgress),
     libList,
+    libExamples,
+    openLibraryExample,
     libSearch,
     libInstall,
+    libInstallZip,
     libUninstall,
     coreSearch,
     coreInstall,

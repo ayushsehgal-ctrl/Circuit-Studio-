@@ -106,6 +106,9 @@ function getPinExitPoint(
   def: ComponentDefinition,
   worldPin: Vec2
 ): Vec2 {
+  if (def.model3D.builtinType === 'breadboard') {
+    return { x: snapGrid(worldPin.x), y: snapGrid(worldPin.y) };
+  }
   const box = getInstanceObstacle(inst, def, OBSTACLE_PAD);
   const dxLeft = Math.abs(worldPin.x - box.minX);
   const dxRight = Math.abs(box.maxX - worldPin.x);
@@ -287,7 +290,8 @@ export function routeCircuitWires(
     const def = library[inst.componentId];
     if (!def) continue;
     const box = getInstanceObstacle(inst, def, OBSTACLE_PAD);
-    obstacles.push(box);
+    // Jumpers lie on top of a breadboard, including between two of its sockets.
+    if (def.model3D.builtinType !== 'breadboard') obstacles.push(box);
     minX = Math.min(minX, box.minX);
     maxX = Math.max(maxX, box.maxX);
     minY = Math.min(minY, box.minY);

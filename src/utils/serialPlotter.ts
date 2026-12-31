@@ -18,7 +18,7 @@ export function parsePlotterLine(rawLine: string): PlotterSample | null {
   const tokens = trimmed.split(/[\s,;]+/).filter(Boolean);
   if (tokens.length === 0) return null;
 
-  const values: Record<string, number> = {};
+  const values: Record<string, number> = Object.create(null);
   let channelIdx = 1;
   let found = 0;
 
@@ -54,24 +54,23 @@ export function parseSerialLogForPlotter(
   log: string,
   maxSamples = 160
 ): { seriesNames: string[]; samples: PlotterSample[] } {
-  const lines = log.split(/\r?\n/);
+  // Serial chunks frequently end halfway through a number. Only plot complete
+  // lines and derive the legend from the visible time window.
+  const lines = log.split(/\r\n|\r|\n/);
   const samples: PlotterSample[] = [];
   const seriesSet = new Set<string>();
 
-  for (const line of lines) {
-    const parsed = parsePlotterLine(line);
-    if (!parsed) continue;
-    for (const k of Object.keys(parsed.values)) {
-      seriesSet.add(k);
-    }
-    samples.push(parsed);
+  for (let i = lines.length - 2; i >= 0 && samples.length < maxSamples; i--) {
+    const parsed = parsePlotterLine(lines[i]);
+    if (parsed) samples.push(parsed);
   }
-
-  const bounded =
-    samples.length > maxSamples ? samples.slice(samples.length - maxSamples) : samples;
+  samples.reverse();
+  for (const sample of samples) {
+    for (const k of Object.keys(sample.values)) seriesSet.add(k);
+  }
 
   return {
     seriesNames: Array.from(seriesSet),
-    samples: bounded,
+    samples,
   };
 }

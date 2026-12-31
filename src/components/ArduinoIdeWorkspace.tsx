@@ -1,30 +1,36 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import Editor, { type OnMount } from '@monaco-editor/react';
-import type * as MonacoNS from 'monaco-editor';
-import {
-  ARDUINO_EXAMPLES,
-  BARE_MINIMUM_SKETCH,
-  DEFAULT_BLINK_SKETCH,
-} from '../data/arduinoExamples';
+import type { SketchFile } from '../../shared/arduinoSketch.mjs';
+import { boardId } from '../../shared/arduinoBoard.mjs';
+import { DEFAULT_ARDUINO_SKETCH } from '../data/arduinoExamples';
+import { sameLine, type SourceLine } from '../simulation/avrDebugger';
 import { useCircuitStore } from '../store/useCircuitStore';
 import type {
   ArduinoBoardInfo,
-  ArduinoCoreInfo,
-  ArduinoLibraryInfo,
+  ArduinoCommandResult,
   ArduinoPortInfo,
+  ArduinoProgrammer,
   CompilerDiagnostic,
 } from '../types/electron';
-import { downloadUint8Array } from '../utils/download';
-import { ensureOfflineMonaco } from '../utils/monacoSetup';
 import { parseSerialLogForPlotter } from '../utils/serialPlotter';
-
-ensureOfflineMonaco();
+import { LINE_ENDINGS, readIdePreferences } from '../utils/idePreferences';
+import { useHardwareDebugger } from '../utils/useHardwareDebugger';
+import { SlidersIcon } from './Icons';
+import { ArduinoPreferences } from './ArduinoPreferences';
+import { ArduinoBoardTools } from './ArduinoBoardTools';
+import { ArduinoDebugPanel, ArduinoHardwareDebugPanel } from './ArduinoDebugPanel';
+import { ArduinoPackageManager } from './ArduinoPackageManager';
+import { ArduinoLibraryExamples } from './ArduinoLibraryExamples';
+import { desktopError } from '../utils/desktopError';
+import { ArduinoSketchActions } from './ArduinoSketchActions';
+import { ArduinoSketchEditor, type SketchSelection } from './ArduinoSketchEditor';
 
 const BAUD_RATES = [300, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 250000];
 const PLOTTER_COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#a855f7', '#06b6d4'];
+const NO_DIAGNOSTICS: CompilerDiagnostic[] = [];
+const NO_BREAKPOINTS: SourceLine[] = [];
 
-type BottomTab = 'output' | 'problems' | 'serial' | 'plotter';
-type SidePanel = 'none' | 'libraries' | 'boards';
+type BuildAction = 'verify' | 'sim' | 'upload' | 'export' | 'debug' | 'debug-upload';
+type SidePanel = 'none' | 'libraries' | 'boards' | 'tools';
 type SerialSource = 'simulator' | 'board';
 
 function SerialPlotterChart({
@@ -158,7 +164,8 @@ export function ArduinoIdeWorkspace({
   const circuit = useCircuitStore((s) => s.circuit);
   const theme = useCircuitStore((s) => s.theme);
   const simulationRunning = useCircuitStore((s) => s.simulationRunning);
-  const simSerialLog = useCircuitStore((s) => s.serialLog);
+  const debug = useCircuitStore((s) => s.simulationDebug?.instanceId === instanceId ? s.simulationDebug : null);
+  const simSerialLog = useCircuitStore((s) => s.serialLogs.get(instanceId) ?? '');
   const clearSimSerialLog = useCircuitStore((s) => s.clearSerialLog);
 
   const closeArduinoIde = useCircuitStore((s) => s.closeArduinoIde);
@@ -169,12 +176,23 @@ export function ArduinoIdeWorkspace({
   const setStatus = useCircuitStore((s) => s.setStatus);
 
   const instance = circuit.instances.find((i) => i.id === instanceId);
-  const code = instance?.properties?.sketchCode ?? DEFAULT_BLINK_SKETCH;
-  const sketchFileName = instance?.properties?.sketchFileName ?? 'Blink.ino';
-  const boardFqbn = instance?.properties?.boardFqbn ?? 'arduino:avr:uno';
+  const code = instance?.properties?.sketchCode ?? DEFAULT_ARDUINO_SKETCH.sketchCode;
+  const sketchFileName = instance?.properties?.sketchFileName ?? DEFAULT_ARDUINO_SKETCH.sketchFileName;
+  const boardFqbn = instance?.properties?.boardFqbn ?? DEFAULT_ARDUINO_SKETCH.boardFqbn;
+  const baseBoard = boardId(boardFqbn);
+  const sketchFiles = instance?.properties?.sketchFiles;
+  const files = useMemo(() => [
+    { name: sketchFileName, text: code }, ...(sketchFiles ?? []),
+  ], [code, sketchFileName, sketchFiles]);
+  const [selection, setSelection] = useState<SketchSelection>({ name: sketchFileName });
+  const [sketchSession, setSketchSession] = useState(0);
+  const mounted = useRef(true);
 
   const api = window.electronAPI?.arduino;
   const isDesktop = Boolean(api);
+  const hardware = useHardwareDebugger(api, instanceId, setSelection);
+  const debugging = !!debug || !!hardware.session;
+  const hardwareLocation = hardware.session?.status === 'paused' ? hardware.session.frames[0]?.location : undefined;
 
   const [boards, setBoards] = useState<ArduinoBoardInfo[]>([
     { name: 'Arduino Uno', fqbn: 'arduino:avr:uno' },
@@ -186,35 +204,48 @@ export function ArduinoIdeWorkspace({
   const [selectedPort, setSelectedPort] = useState<string>('');
   const [cliVersion, setCliVersion] = useState<string>('');
   const [avrInstalled, setAvrInstalled] = useState<boolean | null>(null);
+  const [discoveryRevision, setDiscoveryRevision] = useState(0);
 
-  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<BuildAction | 'manager' | null>(null);
   const [outputLog, setOutputLog] = useState<string>('');
-  const [diagnostics, setDiagnostics] = useState<CompilerDiagnostic[]>([]);
-  const [bottomTab, setBottomTab] = useState<BottomTab>('output');
+  const [problems, setProblems] = useState<{
+    files: SketchFile[];
+    boardFqbn: string;
+    items: CompilerDiagnostic[];
+  } | null>(null);
+  const diagnostics = problems?.files === files && problems.boardFqbn === boardFqbn
+    ? problems.items : NO_DIAGNOSTICS;
+  const bottomTab = useCircuitStore((s) => s.arduinoIdeTab);
+  const setBottomTab = useCircuitStore((s) => s.setArduinoIdeTab);
   const [sidePanel, setSidePanel] = useState<SidePanel>('none');
+  const [preferences, setPreferences] = useState(readIdePreferences);
+  const [preferencesOpen, setPreferencesOpen] = useState(false);
+  const [examplesOpen, setExamplesOpen] = useState(false);
+  const [points, setPoints] = useState<{ files: SketchFile[]; items: SourceLine[] }>();
+  const breakpoints = points?.files === files ? points.items : NO_BREAKPOINTS;
+  const toggleBreakpoint = useCallback((point: SourceLine) => {
+    const next = breakpoints.some((p) => sameLine(p, point))
+      ? breakpoints.filter((p) => !sameLine(p, point)) : [...breakpoints, point];
+    setPoints({ files, items: next });
+    if (useCircuitStore.getState().simulationDebug) useCircuitStore.getState().setDebugBreakpoints(next);
+  }, [files, breakpoints]);
+
+  useEffect(() => useCircuitStore.subscribe((state, previous) => {
+    const paused = state.simulationDebug?.paused;
+    if (state.simulationDebug?.instanceId === instanceId && paused?.location && paused !== previous.simulationDebug?.paused) {
+      setSelection(paused.location);
+    }
+  }), [instanceId]);
 
   // Serial monitor & plotter state
   const [serialSource, setSerialSource] = useState<SerialSource>('simulator');
   const [baudRate, setBaudRate] = useState<number>(9600);
   const [boardSerialConnected, setBoardSerialConnected] = useState<boolean>(false);
+  const [changingConnection, setChangingConnection] = useState(false);
+  const portInUse = boardSerialConnected || changingConnection;
   const [boardSerialLog, setBoardSerialLog] = useState<string>('');
   const [serialInput, setSerialInput] = useState<string>('');
 
-  // Library Manager state
-  const [libQuery, setLibQuery] = useState<string>('');
-  const [libResults, setLibResults] = useState<ArduinoLibraryInfo[]>([]);
-  const [libBusy, setLibBusy] = useState<boolean>(false);
-  const [libError, setLibError] = useState<string>('');
-
-  // Boards Manager state
-  const [coreQuery, setCoreQuery] = useState<string>('');
-  const [coreResults, setCoreResults] = useState<ArduinoCoreInfo[]>([]);
-  const [coreBusy, setCoreBusy] = useState<boolean>(false);
-  const [coreError, setCoreError] = useState<string>('');
-
-  const editorRef = useRef<MonacoNS.editor.IStandaloneCodeEditor | null>(null);
-  const monacoRef = useRef<typeof MonacoNS | null>(null);
-  const inoInputRef = useRef<HTMLInputElement | null>(null);
   const outputPreRef = useRef<HTMLPreElement | null>(null);
   const serialPreRef = useRef<HTMLPreElement | null>(null);
 
@@ -233,33 +264,11 @@ export function ArduinoIdeWorkspace({
     }
   }, [activeSerialLog, bottomTab]);
 
-  const refreshBoardsAndPorts = useCallback(async () => {
-    if (!api) return;
-    try {
-      const [status, detectedPorts, allBoards] = await Promise.all([
-        api.getStatus(),
-        api.listPorts(),
-        api.listBoards(),
-      ]);
-      setCliVersion(status.version);
-      setAvrInstalled(status.avrInstalled);
-      setPorts(detectedPorts);
-      if (allBoards.length > 0) {
-        setBoards(allBoards);
-      }
-      setSelectedPort((prev) => {
-        if (prev && detectedPorts.some((p) => p.address === prev)) return prev;
-        const unoPort = detectedPorts.find((p) => p.fqbn.includes('uno'));
-        return unoPort?.address ?? detectedPorts[0]?.address ?? '';
-      });
-    } catch (err) {
-      setOutputLog((prev) =>
-        `${prev}\n[Refresh error: ${err instanceof Error ? err.message : String(err)}]\n`
-      );
-    }
-  }, [api]);
+  function refreshBoardsAndPorts() {
+    setDiscoveryRevision((revision) => revision + 1);
+  }
 
-  // Load boards/ports & subscribe to CLI streams when workspace opens (never auto-compiles!)
+  // Starting a newer scan or switching Arduinos invalidates the previous scan.
   useEffect(() => {
     if (!api) return;
     let cancelled = false;
@@ -269,18 +278,26 @@ export function ArduinoIdeWorkspace({
         setCliVersion(status.version);
         setAvrInstalled(status.avrInstalled);
         setPorts(detectedPorts);
-        if (allBoards.length > 0) {
-          setBoards(allBoards);
-        }
-        setSelectedPort((prev) => {
-          if (prev && detectedPorts.some((p) => p.address === prev)) return prev;
-          const unoPort = detectedPorts.find((p) => p.fqbn.includes('uno'));
-          return unoPort?.address ?? detectedPorts[0]?.address ?? '';
-        });
+        if (allBoards.length) setBoards(allBoards);
+        setSelectedPort((prev) => detectedPorts.some((p) => p.address === prev) ? prev : '');
       })
-      .catch(() => {
-        // ignore initial probe errors
+      .catch((err) => {
+        if (cancelled) return;
+        setOutputLog((prev) =>
+          `${prev}\n[Refresh error: ${err instanceof Error ? err.message : String(err)}]\n`
+        );
       });
+    return () => { cancelled = true; };
+  }, [api, discoveryRevision]);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  // Opening the workspace only discovers boards/ports and subscribes to streams.
+  useEffect(() => {
+    if (!api) return;
     const unsubLog = api.onLog((chunk) => {
       setOutputLog((prev) => {
         const next = prev + chunk;
@@ -293,161 +310,95 @@ export function ArduinoIdeWorkspace({
         return next.length > 32000 ? next.slice(next.length - 32000) : next;
       });
     });
-    const unsubClosed = api.onSerialClosed(() => {
+    const unsubClosed = api.onSerialClosed((exitCode) => {
       setBoardSerialConnected(false);
+      if (exitCode) setStatus({ type: 'error', text: 'Serial Monitor disconnected. Check the port and reconnect.' });
     });
     return () => {
-      cancelled = true;
       unsubLog();
       unsubSerial();
       unsubClosed();
+      void api.cancelBuild();
       void api.stopSerialMonitor();
     };
-  }, [api]);
+  }, [api, setStatus]);
 
-  // Sync compiler diagnostics to Monaco editor squiggly markers
-  useEffect(() => {
-    const editor = editorRef.current;
-    const monaco = monacoRef.current;
-    if (!editor || !monaco) return;
-    const model = editor.getModel();
-    if (!model) return;
-
-    const markers: MonacoNS.editor.IMarkerData[] = diagnostics.map((d) => ({
-      startLineNumber: d.line,
-      startColumn: d.column,
-      endLineNumber: d.line,
-      endColumn: Math.max(d.column + 1, model.getLineMaxColumn(Math.min(d.line, model.getLineCount()))),
-      message: d.message,
-      severity:
-        d.severity === 'error'
-          ? monaco.MarkerSeverity.Error
-          : d.severity === 'warning'
-            ? monaco.MarkerSeverity.Warning
-            : monaco.MarkerSeverity.Info,
-    }));
-    monaco.editor.setModelMarkers(model, 'arduino-cli', markers);
-  }, [diagnostics]);
-
-  const handleEditorMount: OnMount = (editor, monaco) => {
-    editorRef.current = editor;
-    monacoRef.current = monaco;
-  };
-
-  function jumpToLine(line: number, column = 1) {
-    const editor = editorRef.current;
-    if (!editor) return;
-    editor.revealLineInCenter(line);
-    editor.setPosition({ lineNumber: line, column });
-    editor.focus();
-  }
-
-  function handleNewSketch() {
+  function changeFiles(next: SketchFile[], selectName?: string) {
+    const [main, ...others] = next;
     updateArduinoSketch(instanceId, {
-      sketchCode: BARE_MINIMUM_SKETCH,
-      sketchFileName: 'Sketch.ino',
-    });
-    setDiagnostics([]);
-    setStatus({ type: 'info', text: 'Created new empty sketch.' });
+      sketchFileName: main.name,
+      sketchCode: main.text,
+      sketchFiles: others,
+    }, selectName !== undefined);
+    if (selectName !== undefined) setSelection({ name: selectName });
   }
 
-  function handleLoadExample(exampleId: string) {
-    const ex = ARDUINO_EXAMPLES.find((e) => e.id === exampleId);
-    if (!ex) return;
-    updateArduinoSketch(instanceId, {
-      sketchCode: ex.code,
-      sketchFileName: ex.fileName,
-    });
-    setDiagnostics([]);
-    setStatus({ type: 'info', text: `Loaded example "${ex.name}".` });
-  }
-
-  async function handleOpenIno() {
-    if (window.electronAPI?.openInoDialog) {
-      try {
-        const file = await window.electronAPI.openInoDialog();
-        if (!file) return;
-        updateArduinoSketch(instanceId, {
-          sketchCode: file.text,
-          sketchFileName: file.name,
-        });
-        setDiagnostics([]);
-        setStatus({ type: 'success', text: `Opened "${file.name}".` });
-      } catch (err) {
-        setStatus({
-          type: 'error',
-          text: err instanceof Error ? err.message : String(err),
-        });
-      }
-      return;
-    }
-    inoInputRef.current?.click();
-  }
-
-  async function handleInoFileInput(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    const text = await file.text();
-    updateArduinoSketch(instanceId, {
-      sketchCode: text,
-      sketchFileName: file.name,
-    });
-    setDiagnostics([]);
-    setStatus({ type: 'success', text: `Opened "${file.name}".` });
-  }
-
-  async function handleSaveIno() {
-    if (window.electronAPI?.saveInoDialog) {
-      try {
-        const saved = await window.electronAPI.saveInoDialog({
-          suggestedName: sketchFileName,
-          text: code,
-        });
-        if (!saved) return;
-        updateArduinoSketch(instanceId, { sketchFileName: saved.name });
-        setStatus({ type: 'success', text: `Saved "${saved.name}".` });
-      } catch (err) {
-        setStatus({
-          type: 'error',
-          text: err instanceof Error ? err.message : String(err),
-        });
-      }
-      return;
-    }
-    const bytes = new TextEncoder().encode(code);
-    downloadUint8Array(bytes, sketchFileName);
-    setStatus({ type: 'success', text: `Downloaded "${sketchFileName}".` });
-  }
-
-  async function handleVerify(runInSimulatorAfter = false) {
-    if (!api) {
-      setStatus({
-        type: 'warning',
-        text: 'Arduino CLI compilation is available in the Circuit Studio desktop app.',
-      });
-      return;
-    }
-    setBusyAction(runInSimulatorAfter ? 'sim' : 'verify');
+  function replaceSketch(next: SketchFile[]) {
+    if (!mounted.current) return;
+    changeFiles(next, next[0].name);
+    setSketchSession((session) => session + 1);
     setOutputLog('');
-    setDiagnostics([]);
+    setProblems(null);
+    setStatus({ type: 'info', text: `Opened “${next[0].name}” on ${instance?.label}.` });
+  }
+
+  async function handleBuild(action: BuildAction, programmer?: ArduinoProgrammer) {
+    const uploading = action === 'upload' || action === 'debug-upload';
+    if (!api || busyAction || hardware.session || (uploading && !selectedPort && !programmer?.directUsb)) return;
+    setBusyAction(action);
+    setOutputLog('');
+    setProblems(null);
     setBottomTab('output');
 
+    // Cancel a pending upload as soon as its source or target is replaced. An
+    // already-started flash is allowed to finish in the main process.
+    const unsubscribe = useCircuitStore.subscribe((state, prev) => {
+      if (state.arduinoIdeInstanceId !== instanceId || (state.circuit !== prev.circuit &&
+          state.circuit.instances.find((i) => i.id === instanceId)?.properties !== instance?.properties)) {
+        unsubscribe();
+        void api.cancelBuild();
+      }
+    });
     try {
-      const res = await api.compile({
-        code,
-        sketchName: sketchFileName,
-        fqbn: boardFqbn,
+      const args = {
+        code, sketchName: sketchFileName, sketchFiles, fqbn: boardFqbn,
+        warnings: preferences.warnings, verbose: preferences.verbose,
+      };
+      const res = uploading
+        ? await api.upload({ ...args, ...programmer, port: programmer?.directUsb ? '' : selectedPort, debug: action === 'debug-upload' })
+        : action === 'export' ? await api.exportBinaries(args)
+        : action === 'debug' ? await api.debugSimulator(args) : await api.compile(args);
+      unsubscribe();
+      // Never apply a late result to another project, board or revision of this sketch.
+      const state = useCircuitStore.getState();
+      if (!mounted.current || state.arduinoIdeInstanceId !== instanceId ||
+          state.circuit.instances.find((i) => i.id === instanceId)?.properties !== instance?.properties) {
+        if (res.hardwareDebug) void api.debugControl(res.hardwareDebug.id, 'stop');
+        if (!mounted.current || state.arduinoIdeInstanceId !== instanceId) return;
+        setStatus({ type: 'warning', text: `${res.summary} The sketch changed during the build. Verify again for current results.` });
+        return;
+      }
+      const items = res.diagnostics.map((d) => {
+        const source = files.find((file) => file.name.toLowerCase() === d.file.toLowerCase());
+        return { ...d, file: source?.name ?? (d.file || sketchFileName) };
       });
-      setDiagnostics(res.diagnostics);
+      setProblems({ files, boardFqbn, items });
       if (!res.ok) {
-        setBottomTab(res.diagnostics.length > 0 ? 'problems' : 'output');
+        setBottomTab(items.some((d) => d.severity === 'error') ? 'problems' : 'output');
         setStatus({ type: 'error', text: res.summary });
         return;
       }
 
-      setAvrInstalled(true);
-      if (runInSimulatorAfter) {
+      if (action === 'debug-upload') {
+        if (!res.hardwareDebug) throw new Error('No hardware debugger session returned.');
+        hardware.connected(res.hardwareDebug);
+        setSidePanel('tools');
+        setStatus({ type: 'success', text: res.summary });
+      } else if (action === 'debug') {
+        if (!res.hex || !res.debug) throw new Error('Missing Uno debug image.');
+        state.startArduinoDebug(instanceId, res.hex, res.debug, breakpoints);
+        setSidePanel('tools');
+      } else if (action === 'sim') {
         if (!res.hex) {
           setStatus({
             type: 'warning',
@@ -455,8 +406,7 @@ export function ArduinoIdeWorkspace({
           });
           return;
         }
-        const hexName = `${sketchFileName.replace(/\.ino$/i, '')}.ino.hex`;
-        loadArduinoFirmware(instanceId, res.hex, hexName);
+        loadArduinoFirmware(instanceId, res.hex, `${sketchFileName}.hex`);
         resetSimulation();
         startSimulation();
         closeArduinoIde();
@@ -465,201 +415,86 @@ export function ArduinoIdeWorkspace({
           text: `Compiled "${sketchFileName}" and started simulation on ${instance?.label ?? 'Arduino'}.`,
         });
       } else {
-        setStatus({ type: 'success', text: res.summary });
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setOutputLog((prev) => `${prev}\nError: ${msg}\n`);
-      setStatus({ type: 'error', text: msg });
-    } finally {
-      setBusyAction(null);
-      void refreshBoardsAndPorts();
-    }
-  }
-
-  async function handleUpload() {
-    if (!api) {
-      setStatus({
-        type: 'warning',
-        text: 'Uploading to a real board requires the Circuit Studio desktop app.',
-      });
-      return;
-    }
-    if (!selectedPort) {
-      setStatus({
-        type: 'warning',
-        text: 'Select a serial port before uploading. Click Refresh if you just plugged in a board.',
-      });
-      return;
-    }
-    setBusyAction('upload');
-    setOutputLog('');
-    setDiagnostics([]);
-    setBottomTab('output');
-    setBoardSerialConnected(false);
-
-    try {
-      const res = await api.upload({
-        code,
-        sketchName: sketchFileName,
-        fqbn: boardFqbn,
-        port: selectedPort,
-      });
-      setDiagnostics(res.diagnostics);
-      if (!res.ok) {
-        setBottomTab(res.diagnostics.length > 0 ? 'problems' : 'output');
-        setStatus({ type: 'error', text: res.summary });
-      } else {
-        if (res.hex) {
-          const hexName = `${sketchFileName.replace(/\.ino$/i, '')}.ino.hex`;
-          loadArduinoFirmware(instanceId, res.hex, hexName);
+        if (action === 'upload' && res.hex && boardFqbn === 'arduino:avr:uno') {
+          loadArduinoFirmware(instanceId, res.hex, `${sketchFileName}.hex`);
         }
         setStatus({ type: 'success', text: res.summary });
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setOutputLog((prev) => `${prev}\nUpload error: ${msg}\n`);
+      if (!mounted.current) return;
+      const msg = desktopError(err);
+      setOutputLog((prev) => `${prev}\nError: ${msg}\n`);
       setStatus({ type: 'error', text: msg });
+    } finally {
+      unsubscribe();
+      setBusyAction(null);
+      if (mounted.current && !avrInstalled) refreshBoardsAndPorts();
+    }
+  }
+
+  async function handleToggleBoardSerial() {
+    if (!api || changingConnection) return;
+    setChangingConnection(true);
+    try {
+      if (boardSerialConnected) {
+        await api.stopSerialMonitor();
+      } else {
+        await api.startSerialMonitor({ port: selectedPort, baud: baudRate, fqbn: boardFqbn });
+        setBoardSerialConnected(true);
+      }
+    } catch (err) {
+      if (mounted.current) setStatus({ type: 'error', text: desktopError(err) });
+    } finally {
+      setChangingConnection(false);
+    }
+  }
+
+  async function handleSendSerial() {
+    if (!serialInput) return;
+    const text = serialInput + LINE_ENDINGS[preferences.lineEnding];
+    if (serialSource === 'simulator') {
+      if (onSendSimSerial) {
+        onSendSimSerial(instanceId, text);
+      }
+    } else {
+      if (!api || !boardSerialConnected || changingConnection) return;
+      try {
+        const { ok } = await api.sendSerialMonitor(text);
+        if (!ok) throw new Error('Serial message not sent. Reconnect and try again.');
+      } catch (err) {
+        if (mounted.current) setStatus({ type: 'error', text: desktopError(err) });
+        return;
+      }
+    }
+    setSerialInput((current) => current === serialInput ? '' : current);
+  }
+
+  async function runCommand(run: () => Promise<ArduinoCommandResult | null>, success: string) {
+    if (busyAction) return false;
+    setBusyAction('manager');
+    setBottomTab('output');
+    setOutputLog('');
+    try {
+      const result = await run();
+      if (!mounted.current || !result) return false;
+      if (!result.ok) throw new Error(result.output || 'Arduino command failed.');
+      setStatus({ type: 'success', text: success });
+      if (sidePanel === 'boards') refreshBoardsAndPorts();
+      return true;
+    } catch (err) {
+      if (mounted.current) {
+        const message = desktopError(err);
+        setOutputLog((previous) => previous || message);
+        setStatus({ type: 'error', text: message.split(/\r?\n/).at(-1)! });
+      }
+      return false;
     } finally {
       setBusyAction(null);
     }
   }
 
-  async function handleToggleBoardSerial() {
-    if (!api) return;
-    if (boardSerialConnected) {
-      await api.stopSerialMonitor();
-      setBoardSerialConnected(false);
-      return;
-    }
-    if (!selectedPort) {
-      setStatus({ type: 'warning', text: 'Select a serial port first.' });
-      return;
-    }
-    try {
-      await api.startSerialMonitor({
-        port: selectedPort,
-        baud: baudRate,
-        fqbn: boardFqbn,
-      });
-      setBoardSerialConnected(true);
-      setSerialSource('board');
-    } catch (err) {
-      setStatus({
-        type: 'error',
-        text: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
-
-  async function handleSendSerial() {
-    const text = serialInput;
-    if (!text.trim()) return;
-    if (serialSource === 'simulator') {
-      if (onSendSimSerial) {
-        onSendSimSerial(instanceId, `${text}\n`);
-      }
-    } else if (api && boardSerialConnected) {
-      await api.sendSerialMonitor(`${text}\n`);
-    }
-    setSerialInput('');
-  }
-
-  // Library Manager handlers
-  async function loadLibraries(query: string) {
-    if (!api) return;
-    setLibBusy(true);
-    setLibError('');
-    try {
-      if (!query.trim()) {
-        const installed = await api.libList();
-        setLibResults(installed);
-      } else {
-        const res = await api.libSearch(query);
-        setLibResults(res.libraries);
-        if (res.error) setLibError(res.error);
-      }
-    } catch (err) {
-      setLibError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLibBusy(false);
-    }
-  }
-
-  async function handleLibAction(lib: ArduinoLibraryInfo) {
-    if (!api) return;
-    setLibBusy(true);
-    setBottomTab('output');
-    try {
-      const res = lib.installed
-        ? await api.libUninstall(lib.name)
-        : await api.libInstall(lib.name);
-      setStatus({
-        type: res.ok ? 'success' : 'error',
-        text: res.ok
-          ? `${lib.installed ? 'Removed' : 'Installed'} library "${lib.name}".`
-          : `Failed to ${lib.installed ? 'remove' : 'install'} "${lib.name}".`,
-      });
-      await loadLibraries(libQuery);
-    } finally {
-      setLibBusy(false);
-    }
-  }
-
-  // Boards Manager handlers
-  async function loadCores(query: string) {
-    if (!api) return;
-    setCoreBusy(true);
-    setCoreError('');
-    try {
-      if (!query.trim()) {
-        const installed = await api.coreList();
-        setCoreResults(
-          installed.map((c) => ({
-            id: c.id,
-            name: c.name || c.id,
-            installedVersion: c.installed,
-            latestVersion: c.latest,
-            installed: Boolean(c.installed),
-          }))
-        );
-      } else {
-        const res = await api.coreSearch(query);
-        setCoreResults(res.cores);
-        if (res.error) setCoreError(res.error);
-      }
-    } catch (err) {
-      setCoreError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setCoreBusy(false);
-    }
-  }
-
-  async function handleCoreAction(core: ArduinoCoreInfo) {
-    if (!api) return;
-    setCoreBusy(true);
-    setBottomTab('output');
-    try {
-      const res = core.installed
-        ? await api.coreUninstall(core.id)
-        : await api.coreInstall(core.id);
-      setStatus({
-        type: res.ok ? 'success' : 'error',
-        text: res.ok
-          ? `${core.installed ? 'Removed' : 'Installed'} board package "${core.id}".`
-          : `Failed to ${core.installed ? 'remove' : 'install'} "${core.id}".`,
-      });
-      await Promise.all([loadCores(coreQuery), refreshBoardsAndPorts()]);
-    } finally {
-      setCoreBusy(false);
-    }
-  }
-
   function toggleSidePanel(panel: SidePanel) {
-    const next = sidePanel === panel ? 'none' : panel;
-    setSidePanel(next);
-    if (next === 'libraries') void loadLibraries(libQuery);
-    if (next === 'boards') void loadCores(coreQuery);
+    setSidePanel(sidePanel === panel ? 'none' : panel);
   }
 
   if (!instance) return null;
@@ -667,6 +502,9 @@ export function ArduinoIdeWorkspace({
   const isLight = theme === 'light';
   const errorCount = diagnostics.filter((d) => d.severity === 'error').length;
   const warnCount = diagnostics.filter((d) => d.severity === 'warning').length;
+  const canSendSerial = serialSource === 'simulator'
+    ? simulationRunning && (!!debug || !!instance.properties?.firmwareHex)
+    : boardSerialConnected && !changingConnection;
 
   return (
     <section className="ide-workspace" aria-label="Arduino IDE Workspace">
@@ -680,47 +518,12 @@ export function ArduinoIdeWorkspace({
           >
             ← Circuit
           </button>
-          <span className="ide-target-badge">
-            {instance.label} · {sketchFileName}
-          </span>
+          <span className="ide-target-badge" title={`${instance.label} · ${sketchFileName}`}>{instance.label}</span>
         </div>
 
         <div className="toolbar-divider" />
 
-        {/* Sketch file & examples */}
-        <div className="ide-toolbar-group">
-          <button className="btn small secondary" onClick={handleNewSketch} title="New empty sketch">
-            New
-          </button>
-          <button className="btn small secondary" onClick={() => void handleOpenIno()} title="Open .ino file">
-            Open .ino
-          </button>
-          <button className="btn small secondary" onClick={() => void handleSaveIno()} title="Save .ino file to disk">
-            Save .ino
-          </button>
-          <input
-            ref={inoInputRef}
-            type="file"
-            accept=".ino,.cpp,.c,.h,text/plain"
-            style={{ display: 'none' }}
-            onChange={handleInoFileInput}
-          />
-          <select
-            className="ide-select"
-            aria-label="Load Arduino example"
-            value=""
-            onChange={(e) => {
-              if (e.target.value) handleLoadExample(e.target.value);
-            }}
-          >
-            <option value="">Examples…</option>
-            {ARDUINO_EXAMPLES.map((ex) => (
-              <option key={ex.id} value={ex.id}>
-                {ex.name}
-              </option>
-            ))}
-          </select>
-        </div>
+        <ArduinoSketchActions files={files} onReplace={replaceSketch} onExamples={() => setExamplesOpen(true)} />
 
         <div className="toolbar-divider" />
 
@@ -728,31 +531,33 @@ export function ArduinoIdeWorkspace({
         <div className="ide-toolbar-group">
           <button
             className="btn small secondary"
-            onClick={() => void handleVerify(false)}
-            disabled={busyAction !== null || !isDesktop}
+            onClick={() => void handleBuild('verify')}
+            disabled={busyAction !== null || !isDesktop || !!hardware.session}
             title="Compile and check for errors (arduino-cli compile)"
           >
             {busyAction === 'verify' ? 'Verifying…' : 'Verify'}
           </button>
           <button
             className="btn small primary"
-            onClick={() => void handleVerify(true)}
-            disabled={busyAction !== null || !isDesktop}
-            title="Compile to .hex, load onto this Arduino, and run the Circuit Studio simulator"
+            onClick={() => void handleBuild('sim')}
+            disabled={busyAction !== null || !isDesktop || debugging || boardFqbn !== 'arduino:avr:uno'}
+            title={boardFqbn === 'arduino:avr:uno'
+              ? 'Compile and run this sketch in the Circuit Studio simulator'
+              : 'Select Arduino Uno to run in the simulator'}
           >
             {busyAction === 'sim' ? 'Building…' : 'Run in Simulator'}
           </button>
           <button
             className="btn small secondary"
-            onClick={() => void handleUpload()}
-            disabled={busyAction !== null || !isDesktop || !selectedPort}
+            onClick={() => void handleBuild('upload')}
+            disabled={busyAction !== null || !isDesktop || !selectedPort || changingConnection || debugging}
             title={
               selectedPort
                 ? `Compile and upload to ${selectedPort}`
                 : 'Select a serial port to upload to a physical board'
             }
           >
-            {busyAction === 'upload' ? 'Uploading…' : 'Upload'}
+            {busyAction === 'upload' || busyAction === 'debug-upload' ? 'Uploading…' : 'Upload'}
           </button>
         </div>
 
@@ -763,9 +568,12 @@ export function ArduinoIdeWorkspace({
           <select
             className="ide-select board-select"
             aria-label="Select Arduino board"
-            value={boardFqbn}
-            onChange={(e) => updateArduinoSketch(instanceId, { boardFqbn: e.target.value })}
+            value={baseBoard}
+            title={boardFqbn}
+            disabled={!!busyAction || portInUse || debugging}
+            onChange={(e) => updateArduinoSketch(instanceId, { boardFqbn: e.target.value }, true)}
           >
+            {!boards.some((board) => board.fqbn === baseBoard) && <option value={baseBoard}>{baseBoard}</option>}
             {boards.map((b) => (
               <option key={b.fqbn} value={b.fqbn}>
                 {b.name}
@@ -777,27 +585,29 @@ export function ArduinoIdeWorkspace({
             className="ide-select port-select"
             aria-label="Select serial port"
             value={selectedPort}
-            onChange={(e) => setSelectedPort(e.target.value)}
+            disabled={!!busyAction || portInUse || !!hardware.session}
+            onChange={(e) => { setSelectedPort(e.target.value); setBoardSerialLog(''); }}
           >
-            {ports.length === 0 ? (
-              <option value="">No ports detected</option>
-            ) : (
-              ports.map((p) => (
-                <option key={p.address} value={p.address}>
-                  {p.address}
-                  {p.boardName ? ` (${p.boardName})` : ''}
-                </option>
-              ))
-            )}
+            <option value="">{ports.length ? 'Select port…' : 'No ports detected'}</option>
+            {ports.map((p) => (
+              <option key={p.address} value={p.address}>
+                {p.address}
+                {p.boardName ? ` (${p.boardName})` : ''}
+              </option>
+            ))}
           </select>
 
           <button
             className="btn small secondary"
-            onClick={() => void refreshBoardsAndPorts()}
-            disabled={!isDesktop}
+            onClick={refreshBoardsAndPorts}
+            disabled={!isDesktop || portInUse || !!busyAction || !!hardware.session}
             title="Refresh connected boards and serial ports"
           >
             Refresh
+          </button>
+          <button className={`btn small ${sidePanel === 'tools' ? 'primary' : 'secondary'}`}
+            disabled={!isDesktop} aria-pressed={sidePanel === 'tools'} onClick={() => toggleSidePanel('tools')}>
+            {debugging ? 'Debugger' : 'Tools'}
           </button>
         </div>
 
@@ -808,179 +618,89 @@ export function ArduinoIdeWorkspace({
           <button
             className={`btn small ${sidePanel === 'libraries' ? 'primary' : 'secondary'}`}
             onClick={() => toggleSidePanel('libraries')}
-            disabled={!isDesktop}
+            disabled={!isDesktop || debugging}
           >
             Libraries
           </button>
           <button
             className={`btn small ${sidePanel === 'boards' ? 'primary' : 'secondary'}`}
             onClick={() => toggleSidePanel('boards')}
-            disabled={!isDesktop}
+            disabled={!isDesktop || debugging}
           >
             Boards
           </button>
+          <button className="cad-icon-btn" title="Arduino IDE preferences" aria-label="Arduino IDE preferences"
+            onClick={() => setPreferencesOpen(true)}><SlidersIcon /></button>
         </div>
       </div>
 
+      {preferencesOpen && (
+        <ArduinoPreferences settings={preferences} onApply={setPreferences} onClose={() => setPreferencesOpen(false)} />
+      )}
+      {api && examplesOpen && (
+        <ArduinoLibraryExamples api={api} fqbn={boardFqbn} onOpen={replaceSketch} onClose={() => setExamplesOpen(false)} />
+      )}
+
       {/* Main Split: Side Manager (optional) + Monaco Editor */}
       <div className="ide-main">
-        {sidePanel !== 'none' && (
+        {sidePanel !== 'none' && api && (
           <aside className="ide-side-panel">
-            {sidePanel === 'libraries' ? (
-              <>
-                <div className="ide-side-header">
-                  <span>Library Manager</span>
-                  <button className="icon-btn" onClick={() => setSidePanel('none')}>
-                    ×
-                  </button>
-                </div>
-                <form
-                  className="ide-side-search"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void loadLibraries(libQuery);
-                  }}
-                >
-                  <input
-                    value={libQuery}
-                    onChange={(e) => setLibQuery(e.target.value)}
-                    placeholder="Search libraries (blank = installed)"
-                  />
-                  <button className="btn tiny primary" type="submit" disabled={libBusy}>
-                    Go
-                  </button>
-                </form>
-                <div className="ide-side-list">
-                  {libError && <div className="ide-side-error">{libError}</div>}
-                  {libBusy && <div className="muted">Loading libraries…</div>}
-                  {!libBusy && libResults.length === 0 && !libError && (
-                    <div className="muted">
-                      {libQuery.trim()
-                        ? 'No matching libraries found.'
-                        : 'No libraries installed yet. Search above to install.'}
-                    </div>
-                  )}
-                  {libResults.map((lib) => (
-                    <div key={lib.name} className="ide-pkg-item">
-                      <div className="ide-pkg-head">
-                        <strong>{lib.name}</strong>
-                        <span className="ide-pkg-ver">
-                          {lib.installedVersion || lib.version}
-                        </span>
-                      </div>
-                      {lib.sentence && <div className="ide-pkg-desc">{lib.sentence}</div>}
-                      <div className="ide-pkg-foot">
-                        <span className="muted">{lib.author}</span>
-                        <button
-                          className={`btn tiny ${lib.installed ? 'danger' : 'primary'}`}
-                          disabled={libBusy}
-                          onClick={() => void handleLibAction(lib)}
-                        >
-                          {lib.installed ? 'Remove' : 'Install'}
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </>
+            {hardware.session ? (
+              <ArduinoHardwareDebugPanel session={hardware.session} breakpoints={breakpoints}
+                onControl={(action) => void hardware.control(action, breakpoints)}
+                onJump={(point) => setSelection({ ...point })} onRemove={toggleBreakpoint} />
+            ) : debug ? (
+              <ArduinoDebugPanel session={debug} onJump={(point) => setSelection({ ...point })} onRemove={toggleBreakpoint} />
+            ) : sidePanel === 'tools' ? (
+              <ArduinoBoardTools key={`${baseBoard}:${discoveryRevision}`} api={api} fqbn={boardFqbn} port={selectedPort}
+                disabled={!!busyAction || portInUse}
+                onExport={() => void handleBuild('export')}
+                onDebug={() => void handleBuild('debug')}
+                onHardwareDebug={(device) => void handleBuild('debug-upload', device)}
+                onUpload={(device) => void handleBuild('upload', device)}
+                onBurn={(device) => void runCommand(() => api.burnBootloader({
+                  ...device, fqbn: boardFqbn, port: device.directUsb ? '' : selectedPort, verbose: preferences.verbose,
+                }), 'Bootloader written and verified.')}
+                onClose={() => setSidePanel('none')}
+                onChange={(value) => updateArduinoSketch(instanceId, { boardFqbn: value }, true)} />
             ) : (
-              <>
-                <div className="ide-side-header">
-                  <span>Boards Manager</span>
-                  <button className="icon-btn" onClick={() => setSidePanel('none')}>
-                    ×
-                  </button>
-                </div>
-                <form
-                  className="ide-side-search"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void loadCores(coreQuery);
-                  }}
-                >
-                  <input
-                    value={coreQuery}
-                    onChange={(e) => setCoreQuery(e.target.value)}
-                    placeholder="Search cores (e.g. avr, esp32)"
-                  />
-                  <button className="btn tiny primary" type="submit" disabled={coreBusy}>
-                    Go
-                  </button>
-                </form>
-                <div className="ide-side-list">
-                  {coreError && <div className="ide-side-error">{coreError}</div>}
-                  {coreBusy && <div className="muted">Loading board packages…</div>}
-                  {!coreBusy && coreResults.length === 0 && !coreError && (
-                    <div className="muted">
-                      No cores installed yet. Search &ldquo;arduino:avr&rdquo; or click Verify to install automatically.
-                    </div>
-                  )}
-                  {coreResults.map((core) => (
-                    <div key={core.id} className="ide-pkg-item">
-                      <div className="ide-pkg-head">
-                        <strong>{core.name}</strong>
-                        <span className="ide-pkg-ver">
-                          {core.installedVersion || core.latestVersion}
-                        </span>
-                      </div>
-                      <div className="ide-pkg-desc">{core.id}</div>
-                      <div className="ide-pkg-foot">
-                        <span className="muted">
-                          {core.installed ? 'Installed' : 'Not installed'}
-                        </span>
-                        <button
-                          className={`btn tiny ${core.installed ? 'danger' : 'primary'}`}
-                          disabled={coreBusy}
-                          onClick={() => void handleCoreAction(core)}
-                        >
-                          {core.installed ? 'Remove' : 'Install'}
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </>
+              <ArduinoPackageManager key={sidePanel} api={api} boards={sidePanel === 'boards'}
+                disabled={!!busyAction || portInUse} onClose={() => setSidePanel('none')}
+                onExamples={() => setExamplesOpen(true)}
+                onCommand={runCommand} />
             )}
           </aside>
         )}
 
-        {/* Monaco Code Editor */}
-        <div className="ide-editor-host">
-          <Editor
-            height="100%"
-            language="cpp"
-            theme={isLight ? 'vs' : 'vs-dark'}
-            value={code}
-            onChange={(val) =>
-              updateArduinoSketch(instanceId, { sketchCode: val ?? '' })
-            }
-            onMount={handleEditorMount}
-            options={{
-              minimap: { enabled: false },
-              fontSize: 13,
-              lineNumbers: 'on',
-              tabSize: 2,
-              automaticLayout: true,
-              scrollBeyondLastLine: false,
-              wordWrap: 'off',
-              renderWhitespace: 'selection',
-            }}
-          />
-        </div>
+        <ArduinoSketchEditor
+          key={sketchSession}
+          files={files}
+          selection={selection}
+          diagnostics={diagnostics}
+          isLight={isLight}
+          preferences={preferences}
+          onSelect={setSelection}
+          onChange={changeFiles}
+          breakpoints={breakpoints}
+          onBreakpoint={api ? toggleBreakpoint : undefined}
+          pausedAt={debug?.paused?.location ?? hardwareLocation}
+        />
       </div>
 
       {/* Bottom Output / Problems / Serial Monitor / Serial Plotter Panel */}
       <div className="ide-bottom-panel">
         <div className="ide-bottom-tabs">
-          <div className="ide-tab-buttons">
+          <div className="ide-tab-buttons" role="group" aria-label="Arduino console">
             <button
               className={`ide-tab-btn ${bottomTab === 'output' ? 'active' : ''}`}
+              aria-pressed={bottomTab === 'output'}
               onClick={() => setBottomTab('output')}
             >
               Output
             </button>
             <button
               className={`ide-tab-btn ${bottomTab === 'problems' ? 'active' : ''}`}
+              aria-pressed={bottomTab === 'problems'}
               onClick={() => setBottomTab('problems')}
             >
               Problems
@@ -992,12 +712,14 @@ export function ArduinoIdeWorkspace({
             </button>
             <button
               className={`ide-tab-btn ${bottomTab === 'serial' ? 'active' : ''}`}
+              aria-pressed={bottomTab === 'serial'}
               onClick={() => setBottomTab('serial')}
             >
               Serial Monitor
             </button>
             <button
               className={`ide-tab-btn ${bottomTab === 'plotter' ? 'active' : ''}`}
+              aria-pressed={bottomTab === 'plotter'}
               onClick={() => setBottomTab('plotter')}
             >
               Serial Plotter
@@ -1013,35 +735,35 @@ export function ArduinoIdeWorkspace({
                   value={serialSource}
                   onChange={(e) => setSerialSource(e.target.value as SerialSource)}
                 >
-                  <option value="simulator">Simulator UART</option>
+                  <option value="simulator">Simulator UART · {instance.label}</option>
                   <option value="board">Board Port ({selectedPort || 'none'})</option>
                 </select>
-                <select
-                  className="ide-select compact"
-                  aria-label="Baud rate"
-                  value={baudRate}
-                  onChange={(e) => setBaudRate(Number(e.target.value))}
-                >
-                  {BAUD_RATES.map((b) => (
-                    <option key={b} value={b}>
-                      {b} baud
-                    </option>
-                  ))}
-                </select>
+                {serialSource === 'board' && (
+                  <select
+                    className="ide-select compact"
+                    aria-label="Baud rate"
+                    value={baudRate}
+                    disabled={portInUse}
+                    onChange={(e) => setBaudRate(Number(e.target.value))}
+                  >
+                    {BAUD_RATES.map((b) => <option key={b} value={b}>{b} baud</option>)}
+                  </select>
+                )}
                 {serialSource === 'board' && (
                   <button
                     className={`btn tiny ${boardSerialConnected ? 'danger' : 'primary'}`}
                     onClick={() => void handleToggleBoardSerial()}
-                    disabled={!isDesktop || !selectedPort}
+                    disabled={!isDesktop || changingConnection || (!selectedPort && !boardSerialConnected) || !!hardware.session || !!busyAction}
                   >
-                    {boardSerialConnected ? 'Disconnect' : 'Connect'}
+                    {boardSerialConnected ? changingConnection ? 'Disconnecting…' : 'Disconnect'
+                      : changingConnection ? 'Connecting…' : 'Connect'}
                   </button>
                 )}
                 <button
                   className="btn tiny secondary"
                   onClick={() =>
                     serialSource === 'simulator'
-                      ? clearSimSerialLog()
+                      ? clearSimSerialLog(instanceId)
                       : setBoardSerialLog('')
                   }
                 >
@@ -1051,9 +773,9 @@ export function ArduinoIdeWorkspace({
             )}
             {bottomTab === 'output' && (
               <>
-                {cliVersion && <span className="ide-cli-ver">{cliVersion.split('\n')[0]}</span>}
+                {cliVersion && <span className="ide-cli-ver" title={cliVersion}>{cliVersion.split(' Commit:')[0]}</span>}
                 {avrInstalled === false && (
-                  <span className="ide-cli-ver">arduino:avr installs on first Verify</span>
+                  <span className="ide-cli-ver">First AVR build needs internet</span>
                 )}
                 <button
                   className="btn tiny secondary"
@@ -1087,7 +809,8 @@ export function ArduinoIdeWorkspace({
                     key={`${d.line}-${d.column}-${idx}`}
                     type="button"
                     className={`ide-problem-row ${d.severity}`}
-                    onClick={() => jumpToLine(d.line, d.column)}
+                    disabled={!files.some((file) => file.name === d.file)}
+                    onClick={() => setSelection({ name: d.file, line: d.line, column: d.column })}
                   >
                     <span className="ide-problem-sev">{d.severity.toUpperCase()}</span>
                     <span className="ide-problem-loc">
@@ -1114,6 +837,7 @@ export function ArduinoIdeWorkspace({
               </pre>
               <div className="serial-input-row">
                 <input
+                  aria-label="Serial input"
                   value={serialInput}
                   onChange={(e) => setSerialInput(e.target.value)}
                   onKeyDown={(e) => {
@@ -1124,21 +848,12 @@ export function ArduinoIdeWorkspace({
                       ? 'Send line to simulated Arduino Serial RX…'
                       : 'Send line to physical Arduino Serial RX…'
                   }
-                  disabled={
-                    serialSource === 'simulator'
-                      ? !simulationRunning
-                      : !boardSerialConnected
-                  }
+                  disabled={!canSendSerial}
                 />
                 <button
                   className="btn tiny primary"
                   onClick={() => void handleSendSerial()}
-                  disabled={
-                    !serialInput.trim() ||
-                    (serialSource === 'simulator'
-                      ? !simulationRunning
-                      : !boardSerialConnected)
-                  }
+                  disabled={!serialInput || !canSendSerial}
                 >
                   Send
                 </button>

@@ -1,5 +1,5 @@
 import { exportProjectToCsp, importProjectFromCsp } from '../formats/csp';
-import { useCircuitStore } from '../store/useCircuitStore';
+import { useCircuitStore, type CircuitStudioState } from '../store/useCircuitStore';
 import type { DesktopBinaryFile } from '../types/electron';
 import { downloadUint8Array } from './download';
 
@@ -63,50 +63,51 @@ export async function openExternalCspPayload(payload: DesktopBinaryFile): Promis
   return loadCspBytesIntoStore(payload.data, payload.filePath);
 }
 
-/**
- * Saves the current project as .csp.
- * - In Electron: uses native Save / Save As dialog and writes directly to disk.
- * - In browser: downloads the .csp file.
- * Returns true if saved, false if canceled or failed.
- */
-export async function saveProjectCsp(options?: { saveAs?: boolean }): Promise<boolean> {
+// Serialize writes so that an older, larger archive cannot overwrite a later save.
+let lastSave = Promise.resolve(false);
+
+/** True only when the current project is fully saved and safe to close. */
+export function saveProjectCsp(options?: { saveAs?: boolean }): Promise<boolean> {
   const state = useCircuitStore.getState();
+  lastSave = lastSave.then(() => saveSnapshot(state, !!options?.saveAs));
+  return lastSave;
+}
+
+async function saveSnapshot(state: CircuitStudioState, saveAs: boolean): Promise<boolean> {
+  const sameProject = () => useCircuitStore.getState().projectSession === state.projectSession;
   const safeName = (state.projectName.trim() || 'circuit').replace(/[^a-zA-Z0-9_-]/g, '_');
 
   try {
-    const bytes = await exportProjectToCsp({
-      projectName: state.projectName,
-      circuit: state.circuit,
-      library: state.library,
-      assets: state.assets,
-      createdAt: state.createdAt,
-    });
-
+    const bytes = await exportProjectToCsp(state);
     const api = getDesktopApi();
+    let filePath: string | null = null;
+    let name = `${safeName}.csp`;
     if (api) {
+      // A preceding Save As may have assigned a path while this save was queued.
+      const currentPath = sameProject() ? useCircuitStore.getState().currentFilePath : state.currentFilePath;
       const saved = await api.saveCspDialog({
-        filePath: options?.saveAs ? null : state.currentFilePath,
-        suggestedName: `${safeName}.csp`,
+        filePath: saveAs ? null : currentPath,
+        suggestedName: name,
         data: bytes,
-        forceDialog: Boolean(options?.saveAs),
+        forceDialog: saveAs,
       });
       if (!saved) return false;
-      state.markProjectSaved(saved.filePath);
-      state.setStatus({
-        type: 'success',
-        text: `Saved "${saved.name}".`,
-      });
-      return true;
+      filePath = saved.filePath;
+      name = saved.name;
+    } else {
+      downloadUint8Array(bytes, name);
     }
 
-    downloadUint8Array(bytes, `${safeName}.csp`);
-    state.markProjectSaved(null);
-    state.setStatus({
-      type: 'success',
-      text: `Saved self-contained project "${safeName}.csp".`,
-    });
+    if (!sameProject()) return false;
+    state.markProjectSaved(filePath, state.editRevision);
+    if (useCircuitStore.getState().editRevision !== state.editRevision) {
+      state.setStatus({ type: 'info', text: `Saved "${name}". Newer edits are still unsaved.` });
+      return false;
+    }
+    state.setStatus({ type: 'success', text: `Saved "${name}".` });
     return true;
   } catch (err) {
+    if (!sameProject()) return false;
     state.setStatus({
       type: 'error',
       text: err instanceof Error ? err.message : String(err),

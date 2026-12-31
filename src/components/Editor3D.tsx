@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useThree } from '@react-three/fiber';
 import type { ThreeEvent } from '@react-three/fiber';
 import { Grid, Html, Line, OrbitControls } from '@react-three/drei';
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
 import * as THREE from 'three';
 import { useCircuitStore } from '../store/useCircuitStore';
-import type { ComponentInstance, PinRef, PinType, Vec2, Vec3 } from '../types/circuit';
+import type { ComponentInstance, PinDefinition, PinRef, PinType, Vec2, Vec3 } from '../types/circuit';
+import { contactStrip } from '../data/breadboard';
 import { findPin, getPinWorld3D } from '../utils/geometry';
 import { computePinCallouts, type PinCallout } from '../utils/pinLabels';
 import { getCircuitBounds2D, routeCircuitWires } from '../utils/wireRouting';
@@ -256,7 +257,7 @@ function Wire3D({
   from,
   to,
   routedPoints2D,
-  wireIndex,
+  laneY,
   color,
   isLight,
   selected,
@@ -272,7 +273,7 @@ function Wire3D({
   from: { x: number; y: number; z: number };
   to: { x: number; y: number; z: number };
   routedPoints2D?: Vec2[];
-  wireIndex: number;
+  laneY: number;
   color: string;
   isLight: boolean;
   selected: boolean;
@@ -291,7 +292,6 @@ function Wire3D({
   const { geometry, midPoint } = useMemo(() => {
     const start = new THREE.Vector3(from.x, from.y, from.z);
     const end = new THREE.Vector3(to.x, to.y, to.z);
-    const laneY = 2.2 + (wireIndex % 5) * 0.6;
 
     const controlPts: THREE.Vector3[] = [];
     controlPts.push(start);
@@ -352,7 +352,7 @@ function Wire3D({
       geometry: new THREE.TubeGeometry(curve, tubularSegments, radius, 8, false),
       midPoint: mid,
     };
-  }, [from.x, from.y, from.z, to.x, to.y, to.z, routedPoints2D, wireIndex, selected]);
+  }, [from.x, from.y, from.z, to.x, to.y, to.z, routedPoints2D, laneY, selected]);
 
   const badge = useMemo(
     () => getWireBadgeTexture(wireLabel, color, isLight, selected),
@@ -485,6 +485,52 @@ function WireDragPreview3D({ drag }: { drag: WireEndDrag3D }) {
   );
 }
 
+// One draw call and a single hover label for all 238 sockets.
+function BoardSockets({ pins, pending, onConnect }: {
+  pins: PinDefinition[];
+  pending?: string;
+  onConnect: (pin: string) => void;
+}) {
+  const mesh = useRef<THREE.InstancedMesh>(null);
+  const [hover, setHover] = useState<PinDefinition>();
+  const canvas = useThree((state) => state.gl.domElement);
+  const portal = useMemo(() => ({ current: canvas.parentElement! }), [canvas]);
+  useLayoutEffect(() => {
+    const sockets = mesh.current!;
+    const matrix = new THREE.Matrix4();
+    const color = new THREE.Color();
+    const strip = hover && contactStrip(hover.id);
+    pins.forEach((pin, i) => {
+      const { x, y, z } = pin.position3D;
+      sockets.setMatrixAt(i, matrix.makeTranslation(x, y, z));
+      sockets.setColorAt(i, color.set(pin.id === pending ? '#2563eb'
+        : strip && contactStrip(pin.id) === strip ? '#16a34a' : '#283341'));
+    });
+    sockets.instanceMatrix.needsUpdate = true;
+    if (sockets.instanceColor) sockets.instanceColor.needsUpdate = true;
+    sockets.computeBoundingSphere();
+  }, [pins, pending, hover]);
+
+  return (
+    <>
+      <instancedMesh ref={mesh} args={[undefined, undefined, pins.length]}
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          if (e.button === 0 && e.instanceId !== undefined) onConnect(pins[e.instanceId].id);
+        }}
+        onPointerMove={(e) => { if (e.instanceId !== undefined) setHover(pins[e.instanceId]); }}
+        onPointerOut={() => setHover(undefined)}>
+        <boxGeometry args={[1.55, 0.18, 1.55]} />
+        <meshStandardMaterial />
+      </instancedMesh>
+      {hover && <Html portal={portal} center style={{ pointerEvents: 'none' }}
+        position={[hover.position3D.x, 9, hover.position3D.z]}>
+        <div className="label-3d">{hover.name} · {contactStrip(hover.id)}</div>
+      </Html>}
+    </>
+  );
+}
+
 function Instance3D({
   instance,
   isLight,
@@ -511,9 +557,14 @@ function Instance3D({
   const handlePinClick = useCircuitStore((s) => s.handlePinClick);
 
   const [hoveredPinId, setHoveredPinId] = useState<string | null>(null);
+  // Keep each label in one DOM root while the canvas connects/disconnects its
+  // event target (e.g. switching between the split view and the Arduino IDE).
+  const canvas = useThree((state) => state.gl.domElement);
+  const labelPortal = useMemo(() => ({ current: canvas.parentElement! }), [canvas]);
 
   const def = library[instance.componentId];
-  const callouts = useMemo(() => (def ? computePinCallouts(def) : []), [def]);
+  const board = def?.model3D.builtinType === 'breadboard';
+  const callouts = useMemo(() => (def && !board ? computePinCallouts(def) : []), [def, board]);
   if (!def) return null;
 
   const isSelected = selectedInstanceId === instance.id;
@@ -593,7 +644,8 @@ function Instance3D({
 
       {/* Floating component designator (+ live DC readout when simulating) */}
       <Html
-        position={[0, def.dimensions.height + 3.2, 0]}
+        portal={labelPortal}
+        position={[0, def.dimensions.height + 3.2, board ? -27 : 0]}
         center
         distanceFactor={165}
         style={{ pointerEvents: 'none' }}
@@ -606,6 +658,12 @@ function Instance3D({
         </div>
       </Html>
 
+      {board && <BoardSockets pins={def.pins}
+        pending={pendingWireStart?.instanceId === instance.id ? pendingWireStart.pinId : undefined}
+        onConnect={(pinId) => {
+          onEntityPointerDown();
+          handlePinClick({ instanceId: instance.id, pinId });
+        }} />}
       {/* Every Pin: interactive 3D pin pad + always-visible non-overlapping 3D callout */}
       {callouts.map((callout) => {
         const { pin } = callout;
@@ -752,6 +810,11 @@ function Scene3D({
     () => routeCircuitWires(circuit.instances, circuit.wires, library),
     [circuit.instances, circuit.wires, library]
   );
+  const jumperHeight = circuit.instances.reduce((height, instance) => {
+    const def = library[instance.componentId];
+    return def?.model3D.builtinType === 'breadboard'
+      ? Math.max(height, instance.position.z + def.dimensions.height + 2) : height;
+  }, 2.2);
 
   // Sync canvas cursor for wire hover (grab) and active wire drag (grabbing)
   useEffect(() => {
@@ -1095,7 +1158,7 @@ function Scene3D({
             from={getPinWorld3D(fromInst, fromPin)}
             to={getPinWorld3D(toInst, toPin)}
             routedPoints2D={routedWires[wire.id]?.points}
-            wireIndex={idx}
+            laneY={jumperHeight + (idx % 5) * 0.6}
             color={wire.color}
             isLight={isLight}
             selected={selectedWireId === wire.id}

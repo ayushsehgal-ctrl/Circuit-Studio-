@@ -1,6 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
-import { ArduinoIdeWorkspace } from './components/ArduinoIdeWorkspace';
 import { Editor2D } from './components/Editor2D';
 import { Editor3D } from './components/Editor3D';
 import { ImportCscModal } from './components/ImportCscModal';
@@ -10,13 +9,16 @@ import { SerialDock } from './components/SerialDock';
 import { InspectorSidebar, LibrarySidebar } from './components/Sidebars';
 import { Toolbar } from './components/Toolbar';
 import { useAvrSimulation } from './simulation/useAvrSimulation';
-import { useCircuitStore } from './store/useCircuitStore';
+import { serialMonitorVisible, useCircuitStore } from './store/useCircuitStore';
 import {
   openExternalCspPayload,
   openProjectCspNative,
   saveProjectCsp,
 } from './utils/projectFiles';
 import './App.css';
+
+const ArduinoIdeWorkspace = lazy(() => import('./components/ArduinoIdeWorkspace')
+  .then(({ ArduinoIdeWorkspace }) => ({ default: ArduinoIdeWorkspace })));
 
 export function App() {
   const viewMode = useCircuitStore((s) => s.viewMode);
@@ -40,9 +42,10 @@ export function App() {
   const isDirty = editRevision !== savedRevision;
   const simulationRunning = useCircuitStore((s) => s.simulationRunning);
   const simulationPaused = useCircuitStore((s) => s.simulationPaused);
-  const serialOpen = useCircuitStore((s) => s.serialOpen);
+  const serialOpen = useCircuitStore(serialMonitorVisible);
   const toggleSerial = useCircuitStore((s) => s.toggleSerial);
-  const serialLog = useCircuitStore((s) => s.serialLog);
+  const hasSerialOutput = useCircuitStore((s) => s.arduinoIdeInstanceId
+    ? s.serialLogs.has(s.arduinoIdeInstanceId) : s.serialLogs.size > 0);
   const arduinoIdeInstanceId = useCircuitStore((s) => s.arduinoIdeInstanceId);
   const circuit = useCircuitStore((s) => s.circuit);
   const library = useCircuitStore((s) => s.library);
@@ -284,10 +287,13 @@ export function App() {
 
         <div className="center-column">
           {arduinoIdeInstanceId ? (
-            <ArduinoIdeWorkspace
-              instanceId={arduinoIdeInstanceId}
-              onSendSimSerial={sendSerialText}
-            />
+            <Suspense fallback={<div className="empty-state" role="status">Opening Arduino IDE…</div>}>
+              <ArduinoIdeWorkspace
+                key={arduinoIdeInstanceId}
+                instanceId={arduinoIdeInstanceId}
+                onSendSimSerial={sendSerialText}
+              />
+            </Suspense>
           ) : (
             <>
               <main ref={editorsRef} className={`editors-container mode-${viewMode}`}>
@@ -358,11 +364,12 @@ export function App() {
           <button
             className={`status-dock-btn ${serialOpen ? 'active' : ''}`}
             onClick={toggleSerial}
-            title="Toggle Serial Monitor dock"
+            title="Toggle Serial Monitor"
+            aria-pressed={serialOpen}
           >
             <TerminalIcon size={11} />
             <span>Serial</span>
-            {serialLog && !serialOpen && <span className="status-dot" />}
+            {hasSerialOutput && !serialOpen && <span className="status-dot" />}
             <ChevronUpIcon size={11} />
           </button>
         </div>

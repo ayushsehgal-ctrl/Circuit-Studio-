@@ -1,4 +1,9 @@
 import { z } from 'zod';
+import { MAX_BUSES, MAX_BUS_WIDTH, MAX_NET_LABELS, NAME_PATTERN, netMetadataError } from '../utils/nets';
+import { MAX_FQBN_LENGTH } from '../../shared/arduinoBoard.mjs';
+import { MAX_SKETCH_FILE_BYTES, MAX_SKETCH_FILES, sketchFilesError } from '../../shared/arduinoSketch.mjs';
+
+export { MAX_SKETCH_FILE_BYTES };
 
 export const MAX_MODEL_FILE_BYTES = 25 * 1024 * 1024; // 25 MB
 export const MAX_COMPANION_FILE_BYTES = 15 * 1024 * 1024; // 15 MB per .bin / texture
@@ -68,6 +73,7 @@ export const ComponentCategorySchema = z.enum([
 ]);
 
 export const BuiltinComponentTypeSchema = z.enum([
+  'breadboard',
   'arduino-uno',
   'led',
   'resistor',
@@ -145,7 +151,6 @@ export const ComponentDefinitionSchema = z.object({
 });
 
 export const MAX_HEX_FILE_BYTES = 512 * 1024; // 512 KB max Intel HEX text
-export const MAX_SKETCH_FILE_BYTES = 256 * 1024; // 256 KB max .ino sketch source
 
 export const ComponentInstancePropertiesSchema = z.object({
   voltageV: z.number().finite().positive().max(1000).optional(),
@@ -155,7 +160,21 @@ export const ComponentInstancePropertiesSchema = z.object({
   firmwareFileName: z.string().min(1).max(255).optional(),
   sketchCode: z.string().max(MAX_SKETCH_FILE_BYTES).optional(),
   sketchFileName: z.string().min(1).max(255).optional(),
-  boardFqbn: z.string().min(1).max(128).optional(),
+  sketchFiles: z.array(z.object({ name: z.string(), text: z.string() }))
+    .max(MAX_SKETCH_FILES - 1).optional(),
+  boardFqbn: z.string().min(1).max(MAX_FQBN_LENGTH).optional(),
+}).superRefine((props, ctx) => {
+  // Older single-file projects may have arbitrary display names.
+  if (!props.sketchFiles?.length) return;
+  if (!props.sketchFileName || props.sketchCode === undefined) {
+    ctx.addIssue({ code: 'custom', path: ['sketchFiles'], message: 'Missing main .ino file.' });
+    return;
+  }
+  const error = sketchFilesError([
+    { name: props.sketchFileName, text: props.sketchCode },
+    ...props.sketchFiles,
+  ]);
+  if (error) ctx.addIssue({ code: 'custom', path: ['sketchFiles'], message: error });
 });
 
 export const ComponentInstanceSchema = z.object({
@@ -184,7 +203,18 @@ export const WireSchema = z.object({
 export const CircuitDataSchema = z.object({
   instances: z.array(ComponentInstanceSchema).max(2000),
   wires: z.array(WireSchema).max(5000),
+  netLabels: z.array(z.object({
+    target: z.union([PinRefSchema, z.object({ wireId: z.string().min(1).max(128) })]),
+    name: z.string().min(1).max(44),
+  })).max(MAX_NET_LABELS).optional(),
+  buses: z.array(z.object({
+    name: z.string().regex(NAME_PATTERN),
+    width: z.number().int().min(2).max(MAX_BUS_WIDTH),
+  })).max(MAX_BUSES).optional(),
   nextWireNumber: z.number().int().positive().max(1_000_000).optional(),
+}).superRefine((circuit, ctx) => {
+  const error = netMetadataError(circuit);
+  if (error) ctx.addIssue({ code: 'custom', path: ['netLabels'], message: error });
 });
 
 export const ProjectManifestSchema = z.object({

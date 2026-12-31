@@ -1,8 +1,10 @@
 import type {
   CircuitData,
   ComponentDefinition,
-  ComponentInstance,
+  BuiltinComponentType,
 } from '../types/circuit';
+import { buildNetlist, pinKey, UnionFind } from './netlist';
+export { classifyComponent, pinKey } from './netlist';
 import {
   ARDUINO_UNO_PIN_MAP,
   type ArduinoPinDrive,
@@ -35,14 +37,7 @@ export interface SimulationWarning {
 export interface ComponentSimResult {
   instanceId: string;
   label: string;
-  kind:
-    | 'battery'
-    | 'arduino-uno'
-    | 'resistor'
-    | 'switch'
-    | 'led'
-    | 'dc-motor'
-    | 'unsupported';
+  kind: BuiltinComponentType | 'unsupported';
   simulated: boolean;
   /** Voltage across primary terminals in Volts (e.g. V+ - V-, Vanode - Vcathode, Vp1 - Vp2) */
   voltageV: number;
@@ -108,8 +103,6 @@ export const ARDUINO_IO_ABS_MAX_MA = 40.0;
 export const ARDUINO_LOGIC_HIGH_THRESHOLD_V = 2.5;
 const GMIN = 1e-11; // Minimal conductance to ground to prevent floating-node singularities
 
-type SupportedKind = ComponentSimResult['kind'];
-
 interface VoltageSourceSpec {
   id: string;
   instanceId: string;
@@ -160,41 +153,6 @@ interface ArduinoGpioSpec {
   gndNet: number;
   v5Net: number;
   drive: ArduinoPinDrive;
-}
-
-export function pinKey(instanceId: string, pinId: string): string {
-  return `${instanceId}::${pinId}`;
-}
-
-export function classifyComponent(def: ComponentDefinition | undefined): SupportedKind {
-  if (!def) return 'unsupported';
-  const builtin = def.model3D.builtinType ?? def.symbol2D.builtinType;
-  if (
-    builtin === 'battery' ||
-    builtin === 'arduino-uno' ||
-    builtin === 'resistor' ||
-    builtin === 'switch' ||
-    builtin === 'led' ||
-    builtin === 'dc-motor'
-  ) {
-    return builtin;
-  }
-  switch (def.id) {
-    case 'builtin-battery':
-      return 'battery';
-    case 'builtin-arduino-uno':
-      return 'arduino-uno';
-    case 'builtin-resistor':
-      return 'resistor';
-    case 'builtin-switch':
-      return 'switch';
-    case 'builtin-led':
-      return 'led';
-    case 'builtin-dc-motor':
-      return 'dc-motor';
-    default:
-      return 'unsupported';
-  }
 }
 
 /**
@@ -254,39 +212,6 @@ function solveLinearSystem(A: number[][], b: number[]): number[] | null {
   return x;
 }
 
-class UnionFind {
-  private parent = new Map<string, string>();
-
-  add(key: string): void {
-    if (!this.parent.has(key)) {
-      this.parent.set(key, key);
-    }
-  }
-
-  find(key: string): string {
-    this.add(key);
-    let root = key;
-    while (this.parent.get(root) !== root) {
-      root = this.parent.get(root)!;
-    }
-    let curr = key;
-    while (curr !== root) {
-      const next = this.parent.get(curr)!;
-      this.parent.set(curr, root);
-      curr = next;
-    }
-    return root;
-  }
-
-  union(a: string, b: string): void {
-    const ra = this.find(a);
-    const rb = this.find(b);
-    if (ra !== rb) {
-      this.parent.set(ra, rb);
-    }
-  }
-}
-
 /**
  * Pure, UI-independent steady-state DC circuit solver using Modified Nodal Analysis (MNA).
  * Supports optional live Arduino Uno GPIO/PWM pin states from avr8js.
@@ -315,42 +240,7 @@ export function solveCircuitDC(
   };
 
   // 1. Build electrical netlist via Union-Find across all pins and wires
-  const uf = new UnionFind();
-  const instanceMap = new Map<string, ComponentInstance>();
-  const kindMap = new Map<string, SupportedKind>();
-  const wiredPins = new Set<string>();
-
-  for (const inst of circuit.instances) {
-    instanceMap.set(inst.id, inst);
-    const def = library[inst.componentId];
-    const kind = classifyComponent(def);
-    kindMap.set(inst.id, kind);
-    if (def) {
-      for (const pin of def.pins) {
-        uf.add(pinKey(inst.id, pin.id));
-      }
-    }
-  }
-
-  for (const wire of circuit.wires) {
-    const fromInst = instanceMap.get(wire.from.instanceId);
-    const toInst = instanceMap.get(wire.to.instanceId);
-    if (!fromInst || !toInst) continue;
-    const k1 = pinKey(wire.from.instanceId, wire.from.pinId);
-    const k2 = pinKey(wire.to.instanceId, wire.to.pinId);
-    uf.union(k1, k2);
-    wiredPins.add(k1);
-    wiredPins.add(k2);
-  }
-
-  // Internally tie Arduino Uno's 3 GND header pins (gnd1, gnd2, gnd3) and IOREF/5V to their board nets
-  for (const inst of circuit.instances) {
-    if (kindMap.get(inst.id) === 'arduino-uno') {
-      uf.union(pinKey(inst.id, 'gnd1'), pinKey(inst.id, 'gnd2'));
-      uf.union(pinKey(inst.id, 'gnd1'), pinKey(inst.id, 'gnd3'));
-      uf.union(pinKey(inst.id, '5v'), pinKey(inst.id, 'ioref'));
-    }
-  }
+  const { uf, wiredPins, kindMap } = buildNetlist(circuit, library);
 
   // Assign compact integer net IDs
   const rootToNetId = new Map<string, number>();
@@ -418,9 +308,9 @@ export function solveCircuitDC(
         wiredPins.has(pinKey(inst.id, 'gnd1')) ||
         wiredPins.has(pinKey(inst.id, 'gnd2')) ||
         wiredPins.has(pinKey(inst.id, 'gnd3'));
-      const has5vWire = wiredPins.has(pinKey(inst.id, '5v'));
+      const has5vWire = wiredPins.has(pinKey(inst.id, '5v')) || wiredPins.has(pinKey(inst.id, 'ioref'));
       const has33vWire = wiredPins.has(pinKey(inst.id, '3v3'));
-      const hasAnyGpioWire = ARDUINO_UNO_PIN_MAP.some((m) =>
+      const hasAnyGpioWire = ['sda', 'scl'].some((pin) => wiredPins.has(pinKey(inst.id, pin))) || ARDUINO_UNO_PIN_MAP.some((m) =>
         wiredPins.has(pinKey(inst.id, m.pinId))
       );
 
@@ -556,7 +446,7 @@ export function solveCircuitDC(
   const hasGroundReference = groundNets.size > 0;
   if (!hasGroundReference && circuit.instances.length > 0) {
     const hasSimulatedParts = Array.from(kindMap.values()).some(
-      (k) => k !== 'unsupported'
+      (k) => k !== 'unsupported' && k !== 'breadboard'
     );
     if (hasSimulatedParts) {
       pushWarning(
@@ -914,18 +804,18 @@ export function solveCircuitDC(
       }
     }
 
-    if (kind === 'unsupported') {
+    if (kind === 'unsupported' || kind === 'breadboard') {
       components[inst.id] = {
         instanceId: inst.id,
         label: inst.label,
-        kind: 'unsupported',
-        simulated: false,
+        kind,
+        simulated: kind === 'breadboard',
         voltageV: 0,
         currentA: 0,
         powerW: 0,
         pinVoltages: localPins,
         limitExceeded: false,
-        statusText: 'Not simulated',
+        statusText: kind === 'breadboard' ? 'Tie strips' : 'Not simulated',
       };
       continue;
     }

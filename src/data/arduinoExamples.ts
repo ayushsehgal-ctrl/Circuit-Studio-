@@ -1,9 +1,12 @@
+import type { SketchFile } from '../../shared/arduinoSketch.mjs';
+
 export interface ArduinoExample {
   id: string;
   name: string;
   fileName: string;
   description: string;
   code: string;
+  files?: SketchFile[];
 }
 
 export const DEFAULT_BLINK_SKETCH = `// Blink — turns the LED on pin 13 ON for 500 ms, then OFF for 500 ms.
@@ -19,6 +22,12 @@ void loop() {
   delay(500);
 }
 `;
+
+export const DEFAULT_ARDUINO_SKETCH = {
+  sketchCode: DEFAULT_BLINK_SKETCH,
+  sketchFileName: 'Blink.ino',
+  boardFqbn: 'arduino:avr:uno',
+};
 
 export const BARE_MINIMUM_SKETCH = `void setup() {
   // Put your setup code here, to run once:
@@ -70,6 +79,23 @@ void loop() {
 `,
   },
   {
+    id: 'serial-echo',
+    name: '01. Basics / Serial Echo',
+    fileName: 'SerialEcho.ino',
+    description: 'Send a line in the Serial Monitor to see it echoed back at 9600 baud.',
+    code: `void setup() {
+  Serial.begin(9600);
+  Serial.println("Echo ready");
+}
+
+void loop() {
+  if (Serial.available()) {
+    Serial.write(Serial.read());
+  }
+}
+`,
+  },
+  {
     id: 'serial-plotter-wave',
     name: '02. Plotter / Sine & Cosine Wave',
     fileName: 'SineWavePlotter.ino',
@@ -93,6 +119,48 @@ void loop() {
   delay(60);
 }
 `,
+  },
+  {
+    id: 'blink-files',
+    name: 'Blink & Serial (multiple files)',
+    fileName: 'BlinkSerial.ino',
+    description: 'Blinks the built-in LED and plots its state using a header, C++ and a second Arduino tab.',
+    code: `#include "Led.h"
+
+void setup() {
+  Serial.begin(9600);
+  pinMode(LED_BUILTIN, OUTPUT);
+}
+
+void loop() {
+  showState(true);
+  showState(false);
+}
+`,
+    files: [
+      { name: 'Led.h', text: '#pragma once\n\nvoid setLed(bool on);\n' },
+      {
+        name: 'Led.cpp',
+        text: `#include <Arduino.h>
+#include "Led.h"
+
+void setLed(bool on) {
+  digitalWrite(LED_BUILTIN, on ? HIGH : LOW);
+}
+`,
+      },
+      {
+        name: 'Report.ino',
+        text: `// Arduino combines the .ino tabs before compiling.
+void showState(bool on) {
+  setLed(on);
+  Serial.print("led:");
+  Serial.println(on ? 1 : 0);
+  delay(500);
+}
+`,
+      },
+    ],
   },
   {
     id: 'fade-pwm',

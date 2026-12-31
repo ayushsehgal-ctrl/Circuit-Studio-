@@ -9,8 +9,12 @@ const {
   dialog,
   ipcMain,
   protocol,
+  shell,
 } = require('electron');
 const { createArduinoCliService } = require('./arduinoCli.cjs');
+const { createSketchbook } = require('./sketchbook.cjs');
+const { readSketchSource, readSketchFolder, writeSketchFolder } = require('./sketchFiles.cjs');
+const { sketchFilesError, sketchTextError } = require('../shared/arduinoSketch.mjs');
 
 const APP_SCHEME = 'app';
 const APP_HOST = 'circuit-studio';
@@ -302,6 +306,8 @@ function createMainWindow() {
     mainWindow = null;
   });
 
+  win.webContents.on('render-process-gone', stopArduinoSessions);
+
   if (DEV_SERVER_URL) {
     void win.loadURL(DEV_SERVER_URL);
   } else {
@@ -434,14 +440,12 @@ function registerIpcHandlers() {
     const res = await dialog.showOpenDialog(parent, {
       title: 'Open Arduino Sketch (.ino)',
       properties: ['openFile'],
-      filters: [
-        { name: 'Arduino Sketch (*.ino)', extensions: ['ino'] },
-        { name: 'All Files', extensions: ['*'] },
-      ],
+      filters: [{ name: 'Arduino Sketch (*.ino)', extensions: ['ino'] }],
     });
     if (res.canceled || res.filePaths.length === 0) return null;
     const filePath = res.filePaths[0];
-    const text = await fs.promises.readFile(filePath, 'utf8');
+    if (!/\.ino$/i.test(filePath)) throw new Error('Select an .ino sketch.');
+    const text = await readSketchSource(filePath);
     return {
       filePath,
       name: path.basename(filePath),
@@ -451,16 +455,11 @@ function registerIpcHandlers() {
 
   ipcMain.handle('dialog:save-ino', async (_event, args) => {
     const { suggestedName, text } = args || {};
-    if (typeof text !== 'string') {
-      throw new Error('Invalid sketch payload.');
-    }
+    const name = typeof suggestedName === 'string' ? path.basename(suggestedName.trim()) : '';
+    const error = sketchTextError(name, text);
+    if (error) throw new Error(error);
     const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
-    const defaultName =
-      typeof suggestedName === 'string' && suggestedName.trim().length > 0
-        ? suggestedName.trim().endsWith('.ino')
-          ? suggestedName.trim()
-          : `${suggestedName.trim()}.ino`
-        : 'Sketch.ino';
+    const defaultName = /\.ino$/i.test(name) ? name : `${name || 'Sketch'}.ino`;
 
     const res = await dialog.showSaveDialog(parent, {
       title: 'Save Arduino Sketch (.ino)',
@@ -478,6 +477,53 @@ function registerIpcHandlers() {
     };
   });
 
+  ipcMain.handle('dialog:open-sketch-folder', async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Open Arduino sketch folder',
+      properties: ['openDirectory'],
+    });
+    if (res.canceled || !res.filePaths[0]) return null;
+    return readSketchFolder(res.filePaths[0]);
+  });
+
+  ipcMain.handle('dialog:export-sketch-folder', async (_event, files) => {
+    const error = sketchFilesError(files);
+    if (error) throw new Error(error);
+    const name = files[0].name.slice(0, -4);
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: `Choose where to create the “${name}” sketch folder`,
+      buttonLabel: 'Export here',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || !res.filePaths[0]) return null;
+    const filePath = await writeSketchFolder(res.filePaths[0], files);
+    return { filePath, name };
+  });
+
+  const sketchbook = createSketchbook(app.getPath('userData'));
+  ipcMain.handle('sketchbook:list', () => sketchbook.list());
+  ipcMain.handle('sketchbook:open', (_event, name) => sketchbook.open(name));
+  ipcMain.handle('sketchbook:save', (_event, files) => sketchbook.save(files));
+  ipcMain.handle('sketchbook:choose', async (_event, reset) => {
+    if (reset === true) {
+      await sketchbook.select(null);
+    } else {
+      const res = await dialog.showOpenDialog(mainWindow, {
+        title: 'Choose sketchbook folder',
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      if (res.canceled || !res.filePaths[0]) return null;
+      await sketchbook.select(res.filePaths[0]);
+    }
+    return sketchbook.list();
+  });
+  ipcMain.handle('sketchbook:show', async () => {
+    const dir = await sketchbook.directory();
+    if (!(await fs.promises.stat(dir)).isDirectory()) throw new Error('Sketchbook folder unavailable.');
+    const error = await shell.openPath(dir);
+    if (error) throw new Error(error);
+  });
+
   // ==================== Arduino CLI (Main Process Only) ====================
   const sendIdeLog = (text) => {
     if (mainWindow && !mainWindow.isDestroyed() && text) {
@@ -488,12 +534,30 @@ function registerIpcHandlers() {
   ipcMain.handle('arduino:status', async () => arduinoCli.getStatus());
   ipcMain.handle('arduino:list-ports', async () => arduinoCli.listPorts());
   ipcMain.handle('arduino:list-boards', async () => arduinoCli.listBoards());
+  ipcMain.handle('arduino:board-details', (_event, fqbn) => arduinoCli.boardDetails(fqbn));
   ipcMain.handle('arduino:compile', async (_event, args) =>
     arduinoCli.compileSketch(args || {}, sendIdeLog)
   );
-  ipcMain.handle('arduino:upload', async (_event, args) =>
-    arduinoCli.uploadSketch(args || {}, sendIdeLog)
+  ipcMain.handle('arduino:debug-simulator', (_event, args) => arduinoCli.debugSimulator(args || {}, sendIdeLog));
+  ipcMain.handle('arduino:debug-check', (_event, args) => arduinoCli.debugCheck(args || {}));
+  ipcMain.handle('arduino:debug-control', (_event, id, action, points) => arduinoCli.debugControl(id, action, points));
+  ipcMain.handle('arduino:export', (_event, args) =>
+    arduinoCli.exportSketch(args || {}, sendIdeLog, async () => {
+      const res = await dialog.showOpenDialog(mainWindow, {
+        title: 'Export compiled binaries to a new build folder',
+        buttonLabel: 'Export binaries',
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      return res.canceled ? null : res.filePaths[0];
+    })
   );
+  ipcMain.handle('arduino:upload', ({ sender }, args) =>
+    arduinoCli.uploadSketch(args || {}, sendIdeLog, (event) => {
+      if (!sender.isDestroyed()) sender.send('arduino:debug-event', event);
+    })
+  );
+  ipcMain.handle('arduino:burn-bootloader', (_event, args) => arduinoCli.burnBootloader(args || {}, sendIdeLog));
+  ipcMain.handle('arduino:cancel-build', () => arduinoCli.cancelBuild());
 
   ipcMain.handle('arduino:monitor-start', async (_event, args) =>
     arduinoCli.startSerialMonitor(args || {}, {
@@ -515,17 +579,32 @@ function registerIpcHandlers() {
   ipcMain.handle('arduino:monitor-stop', async () => arduinoCli.stopSerialMonitor());
 
   ipcMain.handle('arduino:lib-list', async () => arduinoCli.libList());
+  ipcMain.handle('arduino:lib-examples', (_event, fqbn) => arduinoCli.libExamples(fqbn));
+  ipcMain.handle('arduino:open-example', (_event, fqbn, id) => arduinoCli.openLibraryExample(fqbn, id));
+  ipcMain.handle('arduino:lib-update-index', () => arduinoCli.libUpdateIndex(sendIdeLog));
   ipcMain.handle('arduino:lib-search', async (_event, query) =>
     arduinoCli.libSearch(query)
   );
   ipcMain.handle('arduino:lib-install', async (_event, name) =>
     arduinoCli.libInstall(name, sendIdeLog)
   );
+  ipcMain.handle('arduino:lib-install-zip', async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Install Arduino library from ZIP',
+      filters: [{ name: 'Arduino library ZIP', extensions: ['zip'] }],
+      properties: ['openFile'],
+    });
+    if (res.canceled || !res.filePaths[0]) return null;
+    return arduinoCli.libInstallZip(res.filePaths[0], sendIdeLog);
+  });
   ipcMain.handle('arduino:lib-uninstall', async (_event, name) =>
     arduinoCli.libUninstall(name, sendIdeLog)
   );
 
   ipcMain.handle('arduino:core-list', async () => arduinoCli.listInstalledCores());
+  ipcMain.handle('arduino:get-board-urls', () => arduinoCli.getBoardUrls());
+  ipcMain.handle('arduino:set-board-urls', (_event, urls) => arduinoCli.setBoardUrls(urls));
+  ipcMain.handle('arduino:core-update-index', () => arduinoCli.coreUpdateIndex(sendIdeLog));
   ipcMain.handle('arduino:core-search', async (_event, query) =>
     arduinoCli.coreSearch(query)
   );
@@ -563,6 +642,12 @@ function registerIpcHandlers() {
   });
 }
 
+function stopArduinoSessions() {
+  arduinoCli?.cancelBuild();
+  arduinoCli?.stopDebugger();
+  arduinoCli?.stopSerialMonitor();
+}
+
 if (gotLock) {
   app.whenReady().then(() => {
     arduinoCli = createArduinoCliService(app);
@@ -580,16 +665,10 @@ if (gotLock) {
     });
   });
 
-  app.on('before-quit', () => {
-    if (arduinoCli) {
-      arduinoCli.stopSerialMonitor();
-    }
-  });
+  app.on('before-quit', stopArduinoSessions);
 
   app.on('window-all-closed', () => {
-    if (arduinoCli) {
-      arduinoCli.stopSerialMonitor();
-    }
+    stopArduinoSessions();
     if (process.platform !== 'darwin') {
       app.quit();
     }

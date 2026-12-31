@@ -6,6 +6,7 @@ import type {
   AvrWorkerEvent,
 } from './arduinoPinMap';
 import { ARDUINO_UNO_FREQ_HZ, AvrRunner } from './avrRunner';
+import { AvrDebugger, type AvrPause } from './avrDebugger';
 
 interface RunnerEntry {
   runner: AvrRunner;
@@ -13,6 +14,7 @@ interface RunnerEntry {
 }
 
 const runners = new Map<string, RunnerEntry>();
+let target: { id: string; debugger: AvrDebugger } | undefined;
 let running = false;
 let loopTimer: ReturnType<typeof setTimeout> | null = null;
 let lastTickWallMs = 0;
@@ -53,12 +55,22 @@ function runTick(): void {
   const elapsedMs = Math.min(MAX_STEP_WALL_MS, Math.max(1, now - lastTickWallMs));
   lastTickWallMs = now;
 
-  const cyclesThisTick = Math.round((ARDUINO_UNO_FREQ_HZ * elapsedMs) / 1000);
+  let cyclesThisTick = Math.round((ARDUINO_UNO_FREQ_HZ * elapsedMs) / 1000);
   const snapshots: Record<string, ArduinoPinSnapshot> = {};
+  let paused: AvrPause | undefined;
 
-  for (const [instanceId, entry] of runners.entries()) {
+  // Run the debug target first. A breakpoint shortens this tick for all MCUs.
+  const ids = target ? [target.id, ...Array.from(runners.keys()).filter((id) => id !== target!.id)] : runners.keys();
+  for (const instanceId of ids) {
+    const entry = runners.get(instanceId)!;
     try {
-      entry.runner.stepCycles(cyclesThisTick);
+      if (target?.id === instanceId) {
+        const before = entry.runner.cpu.cycles;
+        paused = target.debugger.advance(cyclesThisTick);
+        cyclesThisTick = entry.runner.cpu.cycles - before;
+      } else {
+        entry.runner.stepCycles(cyclesThisTick);
+      }
       const serialText = entry.runner.drainSerialOutput();
       if (serialText.length > 0) {
         post({ type: 'serial', instanceId, text: serialText });
@@ -79,6 +91,10 @@ function runTick(): void {
     post({ type: 'state', snapshots });
   }
 
+  if (paused) {
+    running = false;
+    post({ type: 'debug-pause', snapshot: paused });
+  }
   scheduleNextTick();
 }
 
@@ -88,6 +104,8 @@ self.onmessage = (event: MessageEvent<AvrWorkerCommand>) => {
     case 'load': {
       try {
         const runner = new AvrRunner(msg.hex);
+        if (msg.debug) target = { id: msg.instanceId, debugger: new AvrDebugger(runner, msg.debug) };
+        else if (target?.id === msg.instanceId) target = undefined;
         if (msg.inputs) {
           runner.setExternalInputs(msg.inputs);
         }
@@ -107,6 +125,7 @@ self.onmessage = (event: MessageEvent<AvrWorkerCommand>) => {
     }
 
     case 'unload': {
+      if (target?.id === msg.instanceId) target = undefined;
       runners.delete(msg.instanceId);
       emitAllSnapshots();
       break;
@@ -114,6 +133,7 @@ self.onmessage = (event: MessageEvent<AvrWorkerCommand>) => {
 
     case 'run': {
       if (!running) {
+        target?.debugger.resume(msg.step ?? 'continue');
         running = true;
         lastTickWallMs = performance.now();
         scheduleNextTick();
@@ -122,8 +142,14 @@ self.onmessage = (event: MessageEvent<AvrWorkerCommand>) => {
     }
 
     case 'pause': {
+      if (running && target) post({ type: 'debug-pause', snapshot: target.debugger.snapshot() });
       running = false;
       stopLoop();
+      break;
+    }
+
+    case 'breakpoints': {
+      target?.debugger.setBreakpoints(msg.points);
       break;
     }
 
@@ -165,6 +191,7 @@ self.onmessage = (event: MessageEvent<AvrWorkerCommand>) => {
     case 'dispose': {
       running = false;
       stopLoop();
+      target = undefined;
       runners.clear();
       break;
     }

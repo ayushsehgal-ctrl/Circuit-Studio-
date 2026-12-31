@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useCircuitStore } from '../store/useCircuitStore';
+import { LINE_ENDINGS, readIdePreferences } from '../utils/idePreferences';
 import { ChevronDownIcon, TerminalIcon } from './Icons';
 
 export function SerialDock({
@@ -10,13 +11,14 @@ export function SerialDock({
   const circuit = useCircuitStore((s) => s.circuit);
   const library = useCircuitStore((s) => s.library);
   const selectedInstanceId = useCircuitStore((s) => s.selectedInstanceId);
+  const selectInstance = useCircuitStore((s) => s.selectInstance);
   const simulationRunning = useCircuitStore((s) => s.simulationRunning);
-  const serialLog = useCircuitStore((s) => s.serialLog);
   const serialOpen = useCircuitStore((s) => s.serialOpen);
   const setSerialOpen = useCircuitStore((s) => s.setSerialOpen);
   const clearSerialLog = useCircuitStore((s) => s.clearSerialLog);
 
   const [serialInput, setSerialInput] = useState('');
+  const [preferences] = useState(readIdePreferences);
   const serialPreRef = useRef<HTMLPreElement | null>(null);
 
   const arduinoInstances = circuit.instances.filter((i) => {
@@ -24,10 +26,9 @@ export function SerialDock({
     return d?.model3D.builtinType === 'arduino-uno' || d?.id === 'builtin-arduino-uno';
   });
 
-  const selectedIsArduino = arduinoInstances.some((i) => i.id === selectedInstanceId);
-  const activeSerialTargetId = selectedIsArduino
-    ? selectedInstanceId
-    : arduinoInstances[0]?.id ?? null;
+  const target = arduinoInstances.find((i) => i.id === selectedInstanceId) ?? arduinoInstances[0];
+  const canSend = simulationRunning && !!target?.properties?.firmwareHex;
+  const serialLog = useCircuitStore((s) => target && s.serialLogs.get(target.id));
 
   useEffect(() => {
     if (serialPreRef.current) {
@@ -38,8 +39,8 @@ export function SerialDock({
   if (!serialOpen) return null;
 
   function handleSendSerial() {
-    if (!activeSerialTargetId || !serialInput.trim() || !onSendSerial) return;
-    onSendSerial(activeSerialTargetId, `${serialInput}\n`);
+    if (!canSend || !serialInput || !onSendSerial) return;
+    onSendSerial(target.id, serialInput + LINE_ENDINGS[preferences.lineEnding]);
     setSerialInput('');
   }
 
@@ -49,12 +50,19 @@ export function SerialDock({
         <div className="serial-dock-title">
           <TerminalIcon size={12} />
           <span>Serial Monitor</span>
-          <span className="serial-baud">9600 baud</span>
+          {arduinoInstances.length > 1 ? (
+            <select
+              className="ide-select compact" aria-label="Simulated Arduino"
+              value={target.id} onChange={(e) => selectInstance(e.target.value)}
+            >
+              {arduinoInstances.map((board) => <option key={board.id} value={board.id}>{board.label}</option>)}
+            </select>
+          ) : <span className="serial-baud">{target?.label}</span>}
         </div>
         <div className="serial-dock-actions">
           <button
             className="btn tiny secondary"
-            onClick={clearSerialLog}
+            onClick={() => clearSerialLog(target.id)}
             disabled={!serialLog}
           >
             Clear
@@ -85,16 +93,17 @@ export function SerialDock({
               if (e.key === 'Enter') handleSendSerial();
             }}
             placeholder={
-              activeSerialTargetId
-                ? 'Send to Serial RX...'
+              target
+                ? `Send to ${target.label} Serial RX…`
                 : 'Add an Arduino Uno to use Serial Monitor'
             }
-            disabled={!simulationRunning || !activeSerialTargetId}
+            aria-label="Send to simulated Arduino"
+            disabled={!canSend}
           />
           <button
             className="btn tiny primary"
             onClick={handleSendSerial}
-            disabled={!simulationRunning || !activeSerialTargetId || !serialInput.trim()}
+            disabled={!canSend || !serialInput}
           >
             Send
           </button>
