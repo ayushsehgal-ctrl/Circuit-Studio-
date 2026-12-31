@@ -1,0 +1,168 @@
+import { useState } from 'react';
+import { Canvas } from '@react-three/fiber';
+import { OrbitControls } from '@react-three/drei';
+import { importComponentFromCsc } from '../formats/csc';
+import type { ImportedCscComponent } from '../formats/csc';
+import { useCircuitStore } from '../store/useCircuitStore';
+import { readFileAsUint8Array } from '../utils/download';
+import { BuiltinMesh3D, CustomMesh3D } from './BuiltinModels3D';
+
+export function ImportCscModal({ onClose }: { onClose: () => void }) {
+  const registerComponent = useCircuitStore((s) => s.registerComponent);
+  const addInstance = useCircuitStore((s) => s.addInstance);
+  const setStatus = useCircuitStore((s) => s.setStatus);
+
+  const [fileName, setFileName] = useState<string>('');
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [preview, setPreview] = useState<ImportedCscComponent | null>(null);
+
+  async function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setFileName(file.name);
+    setError(null);
+    setPreview(null);
+    setLoading(true);
+    try {
+      const bytes = await readFileAsUint8Array(file);
+      const imported = await importComponentFromCsc(bytes);
+      setPreview(imported);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function handleAdd(placeImmediately: boolean) {
+    if (!preview) return;
+    registerComponent(preview.component, preview.asset);
+    if (placeImmediately) {
+      addInstance(preview.component.id);
+    }
+    setStatus({
+      type: 'success',
+      text: `Imported "${preview.component.name}" into library.`,
+    });
+    onClose();
+  }
+
+  const svgUri = preview?.component.symbol2D.svgContent
+    ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(preview.component.symbol2D.svgContent)}`
+    : null;
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-card modal-md" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h2>Import Component (.csc)</h2>
+          <button className="icon-btn" onClick={onClose} aria-label="Close">
+            ✕
+          </button>
+        </div>
+
+        <div className="modal-body">
+          <label className="file-dropzone">
+            <input
+              type="file"
+              accept=".csc,.zip"
+              onChange={handleFileChange}
+            />
+            <span>
+              {fileName ? `Selected: ${fileName}` : 'Choose a .csc component package…'}
+            </span>
+          </label>
+
+          {loading && <div className="alert info">Validating .csc archive…</div>}
+          {error && <div className="alert error">{error}</div>}
+
+          {preview && (
+            <div className="csc-preview">
+              <div className="csc-preview-visuals">
+                <div className="preview-box">
+                  <div className="preview-label">2D Symbol</div>
+                  {svgUri ? (
+                    <img
+                      src={svgUri}
+                      alt={preview.component.name}
+                      className="preview-svg-img"
+                    />
+                  ) : (
+                    <div className="muted">No SVG symbol</div>
+                  )}
+                </div>
+
+                <div className="preview-box">
+                  <div className="preview-label">3D Model</div>
+                  <div className="preview-3d-canvas">
+                    <Canvas camera={{ position: [40, 35, 45], fov: 40 }}>
+                      <color attach="background" args={['#0b1120']} />
+                      <ambientLight intensity={0.8} />
+                      <directionalLight position={[40, 60, 40]} intensity={1.1} />
+                      <OrbitControls enablePan={false} />
+                      {preview.component.model3D.kind === 'builtin' &&
+                      preview.component.model3D.builtinType ? (
+                        <BuiltinMesh3D type={preview.component.model3D.builtinType} />
+                      ) : (
+                        <CustomMesh3D
+                          model3D={preview.component.model3D}
+                          asset={preview.asset}
+                        />
+                      )}
+                    </Canvas>
+                  </div>
+                </div>
+              </div>
+
+              <div className="csc-meta">
+                <h3>{preview.component.name}</h3>
+                <p className="muted">
+                  Category: <strong>{preview.component.category}</strong> · Dimensions:{' '}
+                  {preview.component.dimensions.width} × {preview.component.dimensions.depth} ×{' '}
+                  {preview.component.dimensions.height} mm · Pins:{' '}
+                  <strong>{preview.component.pins.length}</strong>
+                </p>
+                {preview.component.electricalLimits.maxVoltageV !== undefined && (
+                  <p className="muted">
+                    Max Voltage: {preview.component.electricalLimits.maxVoltageV}V
+                    {preview.component.electricalLimits.maxCurrentMa !== undefined
+                      ? ` · Max Current: ${preview.component.electricalLimits.maxCurrentMa} mA`
+                      : ''}
+                  </p>
+                )}
+                <div className="pin-chips">
+                  {preview.component.pins.map((p) => (
+                    <span key={p.id} className="pin-chip">
+                      {p.name} <em>({p.type})</em>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="modal-footer">
+          <button className="btn secondary" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            className="btn secondary"
+            disabled={!preview}
+            onClick={() => handleAdd(false)}
+          >
+            Add to Library
+          </button>
+          <button
+            className="btn primary"
+            disabled={!preview}
+            onClick={() => handleAdd(true)}
+          >
+            Add &amp; Place
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
