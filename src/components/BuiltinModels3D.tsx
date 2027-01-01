@@ -1,9 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { useFrame } from '@react-three/fiber';
+import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import { Html } from '@react-three/drei';
 import * as THREE from 'three';
 import type { ComponentSimResult } from '../simulation/dcSolver';
+import { servoPose } from '../simulation/servo';
 import type { AssetBinary, BuiltinComponentType, Model3DDefinition } from '../types/circuit';
-import { disposeObject3D, parseModelFromBytes } from '../utils/modelLoader';
+import { motorIndicatorDeg } from '../utils/drawing';
+import { bindServoRig, disposeObject3D, parseModelFromBytes } from '../utils/modelLoader';
+import {
+  DigitBoard, Esp32Board, LightBoard, MotorDriverBoard, PushButtonBody, RangefinderBoard, RelayBoard,
+  RotaryPot, ServoBody, TemperatureBoard,
+} from './ModuleModels3D';
 
 const DEG_TO_RAD = Math.PI / 180;
 
@@ -33,14 +39,9 @@ function getResistorBandColors(ohms: number): [string, string, string] {
   ];
 }
 
-function DcMotorMesh3D({ motorRpm }: { motorRpm: number }) {
-  const rotorRef = useRef<THREE.Group | null>(null);
-
-  useFrame((_, delta) => {
-    if (!rotorRef.current || motorRpm === 0) return;
-    const visualRadPerSec = (motorRpm / 3000) * 14;
-    rotorRef.current.rotation.z += visualRadPerSec * delta;
-  });
+function DcMotorMesh3D({ simResult }: { simResult?: ComponentSimResult }) {
+  const motorRpm = simResult?.motorRpm ?? 0;
+  const angle = motorIndicatorDeg(simResult?.motorTurns) * DEG_TO_RAD;
 
   return (
     <group>
@@ -60,7 +61,7 @@ function DcMotorMesh3D({ motorRpm }: { motorRpm: number }) {
         <meshStandardMaterial color="#cbd5e1" metalness={0.88} roughness={0.22} />
       </mesh>
       {/* Rotating drive shaft + indicator blade */}
-      <group ref={rotorRef} position={[0, 12, -16.5]}>
+      <group rotation={[0, 0, angle]} position={[0, 12, -16.5]}>
         <mesh rotation={[Math.PI / 2, 0, 0]} castShadow>
           <cylinderGeometry args={[1.6, 1.6, 10, 16]} />
           <meshStandardMaterial color="#e2e8f0" metalness={0.92} roughness={0.18} />
@@ -357,7 +358,7 @@ function Led5mmMesh3D({ simResult }: { simResult?: ComponentSimResult }) {
   const lit = Boolean(simResult?.ledLit);
   const brightness = simResult?.ledBrightness ?? 0;
   const emissiveIntensity = lit ? 0.5 + brightness * 2.2 : 0.04;
-  const bodyColor = lit ? '#ef4444' : '#b91c1c';
+  const bodyColor = simResult?.burntOut ? '#241d19' : lit ? '#ef4444' : '#b91c1c';
   const flangeGeometry = useMemo(() => createLedFlangeGeometry(), []);
 
   useEffect(() => {
@@ -419,7 +420,7 @@ function Led5mmMesh3D({ simResult }: { simResult?: ComponentSimResult }) {
           emissiveIntensity={emissiveIntensity}
           roughness={0.16}
           transparent
-          opacity={lit ? 0.94 : 0.72}
+          opacity={simResult?.burntOut ? 1 : lit ? 0.94 : 0.72}
         />
       </mesh>
 
@@ -432,22 +433,32 @@ function Led5mmMesh3D({ simResult }: { simResult?: ComponentSimResult }) {
           emissiveIntensity={emissiveIntensity}
           roughness={0.12}
           transparent
-          opacity={lit ? 0.96 : 0.75}
+          opacity={simResult?.burntOut ? 1 : lit ? 0.96 : 0.75}
         />
       </mesh>
     </group>
   );
 }
 
+export function PackageBody({ dimensions }: { dimensions: import('../types/circuit').ComponentDimensions }) {
+  const { width, height, depth } = dimensions;
+  return <mesh position={[0, height / 2, 0]}>
+    <boxGeometry args={[width, height, depth]} />
+    <meshStandardMaterial color="#28564e" roughness={0.65} />
+  </mesh>;
+}
+
 export function BuiltinMesh3D({
   type,
   simResult,
   switchClosed = false,
+  wiperPercent,
   resistanceOhm = 220,
 }: {
   type: BuiltinComponentType;
   simResult?: ComponentSimResult;
   switchClosed?: boolean;
+  wiperPercent?: number;
   resistanceOhm?: number;
 }) {
   switch (type) {
@@ -478,8 +489,109 @@ export function BuiltinMesh3D({
     case 'arduino-uno':
       return <ArduinoUnoMesh3D simResult={simResult} />;
 
+    case 'esp32':
+      return <Esp32Board />;
+
+    case 'servo':
+      return <ServoBody angle={servoPose(simResult)?.[0]?.angleDeg} />;
+
+    case 'relay':
+      return <RelayBoard on={simResult?.switchClosed} />;
+
+    case 'motor-driver':
+      return <MotorDriverBoard />;
+
+    case 'display':
+      return <DigitBoard mask={simResult?.segmentMask} />;
+
+    case 'button':
+      return <PushButtonBody pressed={simResult?.switchClosed} />;
+
+    case 'potentiometer':
+      return <RotaryPot percent={wiperPercent} />;
+
+    case 'temperature-sensor':
+      return <TemperatureBoard />;
+
+    case 'light-sensor':
+      return <LightBoard />;
+
+    case 'distance-sensor':
+      return <RangefinderBoard />;
+
     case 'led':
       return <Led5mmMesh3D simResult={simResult} />;
+
+    case 'bench-supply':
+    case 'signal-generator':
+      return <group>
+        <mesh position={[0, 5, 0]} castShadow><boxGeometry args={[40, 10, 24]} />
+          <meshStandardMaterial color="#64748b" /></mesh>
+        <mesh position={[-6.5, 10, -4]}><boxGeometry args={[23, 0.5, 12]} />
+          <meshStandardMaterial color="#0a2024" /></mesh>
+        {type === 'bench-supply' ? [-6, -2].map((z) => <mesh key={z} position={[-6.5, 10.3, z]}>
+          <boxGeometry args={[18, 0.1, 1.15]} /><meshBasicMaterial color={z === -6 ? '#5eead4' : '#ffc462'} />
+        </mesh>) : Array.from({ length: 19 }, (_, i) => <mesh key={i} position={[i - 15.5, 10.3, -4 - 3 * Math.sin(i * Math.PI / 9)]}>
+          <boxGeometry args={[1, 0.1, 1.15]} /><meshBasicMaterial color="#5eead4" />
+        </mesh>)}
+        <mesh position={[12, 12, -4]}><cylinderGeometry args={[4, 4, 4, 28]} />
+          <meshStandardMaterial color="#242d3b" /></mesh>
+        <mesh position={[12, 14, -6.4]}><boxGeometry args={[0.55, 0.15, 2.7]} /><meshStandardMaterial color="white" /></mesh>
+        {[-12, 12].map((x) => <group key={x} position={[x, 11, 7]}>
+          <mesh><cylinderGeometry args={[3, 3, 2, 20]} /><meshStandardMaterial color={x < 0 ? '#d52e35' : '#181d26'} /></mesh>
+          <mesh><cylinderGeometry args={[1.35, 1.35, 2.1, 16]} /><meshStandardMaterial color="#d4d8de" metalness={0.7} /></mesh>
+        </group>)}
+      </group>;
+
+    case 'transistor':
+      return <group>
+        <mesh position={[0, 8, 0]} castShadow>
+          <cylinderGeometry args={[4, 4, 8, 24, 1, false, Math.PI / 2, Math.PI]} />
+          <meshStandardMaterial color="#282b32" />
+        </mesh>
+        <mesh position={[0, 8, 0.7]} castShadow>
+          <boxGeometry args={[8, 8, 1.5]} /><meshStandardMaterial color="#272931" />
+        </mesh>
+        {[-5, 0, 5].map((x) => <group key={x} position={[x, 0, 3]}>
+          <mesh position={[0, 2, 0]}><boxGeometry args={[0.6, 4, 0.5]} />
+            <meshStandardMaterial color="#b8c4d7" metalness={0.6} /></mesh>
+          <mesh position={[-x / 4, 4, -1.5]} rotation={[0, Math.atan(x / 6), 0]}>
+            <boxGeometry args={[0.6, 0.6, Math.hypot(x / 2, 3) + 0.5]} />
+            <meshStandardMaterial color="#b8c4d7" metalness={0.6} /></mesh>
+        </group>)}
+      </group>;
+
+    case 'diode':
+      return <group rotation={[0, 0, -Math.PI / 2]} position={[0, 2.5, 0]}>
+        <mesh><cylinderGeometry args={[0.42, 0.42, 22, 12]} />
+          <meshStandardMaterial color="#cbd5e1" metalness={0.72} /></mesh>
+        <mesh castShadow><cylinderGeometry args={[2.45, 2.45, 10, 24]} />
+          <meshStandardMaterial color="#20252d" roughness={0.5} /></mesh>
+        <mesh position={[0, 2.8, 0]}><cylinderGeometry args={[2.47, 2.47, 1.45, 24]} />
+          <meshStandardMaterial color="#dbe2ec" /></mesh>
+      </group>;
+
+    case 'capacitor':
+      return <group>
+        <mesh position={[0, 6.5, 0]} castShadow>
+          <boxGeometry args={[11, 9, 7]} />
+          <meshStandardMaterial color="#1464a3" roughness={0.4} />
+        </mesh>
+        {[-1, 1].map((side) => <group key={side}>
+          <mesh position={[side * 6, 2.5, 0]} rotation={[0, 0, Math.PI / 2]}>
+            <cylinderGeometry args={[0.36, 0.36, 3.5, 10]} />
+            <meshStandardMaterial color="#cbd5e1" metalness={0.7} />
+          </mesh>
+          <mesh position={[side * 7.5, 1.25, 0]}>
+            <cylinderGeometry args={[0.36, 0.36, 2.5, 10]} />
+            <meshStandardMaterial color="#cbd5e1" metalness={0.7} />
+          </mesh>
+          <mesh position={[side * 1, 11.02, 0]}>
+            <boxGeometry args={[0.55, 0.05, 4]} />
+            <meshStandardMaterial color="#d5f0ff" />
+          </mesh>
+        </group>)}
+      </group>;
 
     case 'resistor': {
       const [b1, b2, b3] = getResistorBandColors(resistanceOhm);
@@ -521,6 +633,10 @@ export function BuiltinMesh3D({
             <meshStandardMaterial color="#dfbe8b" roughness={0.48} />
           </mesh>
           {/* 4 precision color bands */}
+          {simResult?.burntOut && <mesh position={[0, 2.8, 0]} rotation={[0, 0, Math.PI / 2]}>
+            <cylinderGeometry args={[2.27, 2.21, 7.8, 20]} />
+            <meshStandardMaterial color="#30231d" roughness={0.95} />
+          </mesh>}
           <mesh position={[-3.3, 2.8, 0]} rotation={[0, 0, Math.PI / 2]}>
             <cylinderGeometry args={[2.14, 2.14, 1.15, 20]} />
             <meshStandardMaterial color={b1} roughness={0.42} />
@@ -542,7 +658,7 @@ export function BuiltinMesh3D({
     }
 
     case 'dc-motor':
-      return <DcMotorMesh3D motorRpm={simResult?.motorRpm ?? 0} />;
+      return <DcMotorMesh3D simResult={simResult} />;
 
     case 'battery':
       return (
@@ -638,13 +754,16 @@ export function BuiltinMesh3D({
 export function CustomMesh3D({
   model3D,
   asset,
+  servoJoints,
 }: {
   model3D: Model3DDefinition;
   asset?: AssetBinary;
+  servoJoints?: ReturnType<typeof servoPose>;
 }) {
   const [state, setState] = useState<{
-    assetId?: string;
+    asset?: AssetBinary;
     obj: THREE.Group | null;
+    applyPose?: ReturnType<typeof bindServoRig>;
     error: string | null;
   }>({ obj: null, error: null });
 
@@ -663,12 +782,13 @@ export function CustomMesh3D({
           return;
         }
         created = res.object;
-        setState({ assetId: asset.id, obj: res.object, error: null });
+        const applyPose = model3D.servoRig && bindServoRig(res.object, model3D.servoRig);
+        setState({ asset, obj: res.object, applyPose, error: null });
       })
       .catch((err) => {
         if (!active) return;
         setState({
-          assetId: asset.id,
+          asset,
           obj: null,
           error: err instanceof Error ? err.message : String(err),
         });
@@ -680,16 +800,20 @@ export function CustomMesh3D({
         disposeObject3D(created);
       }
     };
-  }, [asset, model3D.format]);
+  }, [asset, model3D.format, model3D.servoRig]);
 
-  const loadedObj = asset && state.assetId === asset.id ? state.obj : null;
-  const loadError = !asset || !model3D.format ? 'Missing 3D asset' : state.assetId === asset.id ? state.error : null;
+  const loadedObj = asset && state.asset === asset ? state.obj : null;
+  const loadError = !asset || !model3D.format ? 'Missing 3D asset' : state.asset === asset ? state.error : null;
+  useLayoutEffect(() => {
+    if (loadedObj) state.applyPose?.(servoJoints);
+  }, [loadedObj, state, servoJoints]);
 
   if (loadError || !loadedObj) {
     return (
       <mesh position={[0, 5, 0]}>
         <boxGeometry args={[14, 10, 14]} />
         <meshStandardMaterial color="#475569" wireframe />
+        {loadError && model3D.servoRig && <Html center><span className="label-3d warn">{loadError}</span></Html>}
       </mesh>
     );
   }

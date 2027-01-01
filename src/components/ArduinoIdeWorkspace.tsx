@@ -12,17 +12,20 @@ import type {
   CompilerDiagnostic,
 } from '../types/electron';
 import { parseSerialLogForPlotter } from '../utils/serialPlotter';
+import { emptyReadings, receiveReadings } from '../utils/boardReadings';
+import { BoardLiveView } from './BoardLiveView';
 import { LINE_ENDINGS, readIdePreferences } from '../utils/idePreferences';
 import { useHardwareDebugger } from '../utils/useHardwareDebugger';
 import { SlidersIcon } from './Icons';
 import { ArduinoPreferences } from './ArduinoPreferences';
 import { ArduinoBoardTools } from './ArduinoBoardTools';
-import { ArduinoDebugPanel, ArduinoHardwareDebugPanel } from './ArduinoDebugPanel';
+import { ArduinoDebugPanel, ArduinoHardwareDebugPanel, type WatchList } from './ArduinoDebugPanel';
 import { ArduinoPackageManager } from './ArduinoPackageManager';
 import { ArduinoLibraryExamples } from './ArduinoLibraryExamples';
 import { desktopError } from '../utils/desktopError';
 import { ArduinoSketchActions } from './ArduinoSketchActions';
 import { ArduinoSketchEditor, type SketchSelection } from './ArduinoSketchEditor';
+import { useTutorialHint } from './tutorialHint';
 
 const BAUD_RATES = [300, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 250000];
 const PLOTTER_COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#a855f7', '#06b6d4'];
@@ -161,6 +164,7 @@ export function ArduinoIdeWorkspace({
   instanceId: string;
   onSendSimSerial?: (instanceId: string, text: string) => void;
 }) {
+  const { highlight } = useTutorialHint();
   const circuit = useCircuitStore((s) => s.circuit);
   const theme = useCircuitStore((s) => s.theme);
   const simulationRunning = useCircuitStore((s) => s.simulationRunning);
@@ -222,6 +226,8 @@ export function ArduinoIdeWorkspace({
   const [preferencesOpen, setPreferencesOpen] = useState(false);
   const [examplesOpen, setExamplesOpen] = useState(false);
   const [points, setPoints] = useState<{ files: SketchFile[]; items: SourceLine[] }>();
+  const [watchItems, setWatchItems] = useState<WatchList['items']>([]);
+  const watches = { items: watchItems, onChange: setWatchItems };
   const breakpoints = points?.files === files ? points.items : NO_BREAKPOINTS;
   const toggleBreakpoint = useCallback((point: SourceLine) => {
     const next = breakpoints.some((p) => sameLine(p, point))
@@ -244,6 +250,13 @@ export function ArduinoIdeWorkspace({
   const [changingConnection, setChangingConnection] = useState(false);
   const portInUse = boardSerialConnected || changingConnection;
   const [boardSerialLog, setBoardSerialLog] = useState<string>('');
+  const [boardReadings, setBoardReadings] = useState(emptyReadings);
+  const [readingSession, setReadingSession] = useState(0);
+  function clearPort() {
+    setBoardSerialLog('');
+    setBoardReadings(emptyReadings());
+    setReadingSession((n) => n + 1);
+  }
   const [serialInput, setSerialInput] = useState<string>('');
 
   const outputPreRef = useRef<HTMLPreElement | null>(null);
@@ -305,6 +318,8 @@ export function ArduinoIdeWorkspace({
       });
     });
     const unsubSerial = api.onSerialData((chunk) => {
+      const received = Date.now();
+      setBoardReadings((prev) => receiveReadings(prev, chunk, received));
       setBoardSerialLog((prev) => {
         const next = prev + chunk;
         return next.length > 32000 ? next.slice(next.length - 32000) : next;
@@ -335,6 +350,7 @@ export function ArduinoIdeWorkspace({
 
   function replaceSketch(next: SketchFile[]) {
     if (!mounted.current) return;
+    setWatchItems([]);
     changeFiles(next, next[0].name);
     setSketchSession((session) => session + 1);
     setOutputLog('');
@@ -439,6 +455,7 @@ export function ArduinoIdeWorkspace({
       if (boardSerialConnected) {
         await api.stopSerialMonitor();
       } else {
+        clearPort();
         await api.startSerialMonitor({ port: selectedPort, baud: baudRate, fqbn: boardFqbn });
         setBoardSerialConnected(true);
       }
@@ -513,6 +530,7 @@ export function ArduinoIdeWorkspace({
         <div className="ide-toolbar-group">
           <button
             className="btn small secondary"
+            {...highlight('run')}
             onClick={closeArduinoIde}
             title="Return to 2D/3D Circuit Editor"
           >
@@ -586,7 +604,7 @@ export function ArduinoIdeWorkspace({
             aria-label="Select serial port"
             value={selectedPort}
             disabled={!!busyAction || portInUse || !!hardware.session}
-            onChange={(e) => { setSelectedPort(e.target.value); setBoardSerialLog(''); }}
+            onChange={(e) => { setSelectedPort(e.target.value); clearPort(); }}
           >
             <option value="">{ports.length ? 'Select port…' : 'No ports detected'}</option>
             {ports.map((p) => (
@@ -646,11 +664,11 @@ export function ArduinoIdeWorkspace({
         {sidePanel !== 'none' && api && (
           <aside className="ide-side-panel">
             {hardware.session ? (
-              <ArduinoHardwareDebugPanel session={hardware.session} breakpoints={breakpoints}
+              <ArduinoHardwareDebugPanel session={hardware.session} breakpoints={breakpoints} watches={watches}
                 onControl={(action) => void hardware.control(action, breakpoints)}
                 onJump={(point) => setSelection({ ...point })} onRemove={toggleBreakpoint} />
             ) : debug ? (
-              <ArduinoDebugPanel session={debug} onJump={(point) => setSelection({ ...point })} onRemove={toggleBreakpoint} />
+              <ArduinoDebugPanel session={debug} watches={watches} onJump={(point) => setSelection({ ...point })} onRemove={toggleBreakpoint} />
             ) : sidePanel === 'tools' ? (
               <ArduinoBoardTools key={`${baseBoard}:${discoveryRevision}`} api={api} fqbn={boardFqbn} port={selectedPort}
                 disabled={!!busyAction || portInUse}
@@ -724,12 +742,16 @@ export function ArduinoIdeWorkspace({
             >
               Serial Plotter
             </button>
+            <button className={`ide-tab-btn ${bottomTab === 'readings' ? 'active' : ''}`}
+              aria-pressed={bottomTab === 'readings'} onClick={() => { setSerialSource('board'); setBottomTab('readings'); }}>
+              Live readings
+            </button>
           </div>
 
           <div className="ide-bottom-meta">
-            {(bottomTab === 'serial' || bottomTab === 'plotter') && (
+            {(bottomTab === 'serial' || bottomTab === 'plotter' || bottomTab === 'readings') && (
               <>
-                <select
+                {bottomTab === 'readings' ? <span>Board Port ({selectedPort || 'none'})</span> : <select
                   className="ide-select compact"
                   aria-label="Serial source"
                   value={serialSource}
@@ -737,7 +759,7 @@ export function ArduinoIdeWorkspace({
                 >
                   <option value="simulator">Simulator UART · {instance.label}</option>
                   <option value="board">Board Port ({selectedPort || 'none'})</option>
-                </select>
+                </select>}
                 {serialSource === 'board' && (
                   <select
                     className="ide-select compact"
@@ -764,7 +786,7 @@ export function ArduinoIdeWorkspace({
                   onClick={() =>
                     serialSource === 'simulator'
                       ? clearSimSerialLog(instanceId)
-                      : setBoardSerialLog('')
+                      : clearPort()
                   }
                 >
                   Clear
@@ -864,6 +886,8 @@ export function ArduinoIdeWorkspace({
           {bottomTab === 'plotter' && (
             <SerialPlotterChart log={activeSerialLog} isLight={isLight} />
           )}
+          {bottomTab === 'readings' && <BoardLiveView key={readingSession} readings={boardReadings}
+            desktop={isDesktop} port={selectedPort} connected={boardSerialConnected} />}
         </div>
       </div>
     </section>

@@ -9,9 +9,12 @@
   "scripts": {
     "dev": "vite",
     "dev:electron": "node scripts/electron-dev.mjs",
+    "setup:router": "node scripts/setup-tools.mjs router",
+    "setup:mac": "node scripts/setup-tools.mjs mac",
     "build": "tsc -b && vite build",
     "build:electron": "npm run build && electron-builder --win nsis --x64",
     "build:electron:dir": "npm run build && electron-builder --win --x64 --dir",
+    "build:mac": "npm run build && node scripts/build-mac.mjs",
     "lint": "oxlint",
     "preview": "vite preview",
     "test": "vitest run"
@@ -35,7 +38,8 @@
         "from": "resources/arduino-cli",
         "to": "arduino-cli",
         "filter": [
-          "**/*"
+          "arduino-cli.exe",
+          "LICENSE.txt"
         ]
       }
     ],
@@ -69,6 +73,7 @@
     }
   },
   "dependencies": {
+    "@dimforge/rapier3d-compat": "^0.21.0",
     "@monaco-editor/react": "^4.7.0",
     "@react-three/drei": "^10.7.9",
     "@react-three/fiber": "^9.8.2",
@@ -84,6 +89,7 @@
     "zustand": "^5.1.1"
   },
   "devDependencies": {
+    "@electron/asar": "3.4.1",
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
@@ -92,6 +98,8 @@
     "electron": "^45.8.3",
     "electron-builder": "^26.18.0",
     "oxlint": "^1.98.0",
+    "plist": "3.1.0",
+    "tar": "7.5.24",
     "typescript": "~7.1.2",
     "vite": "^8.4.5",
     "vitest": "^5.1.2"

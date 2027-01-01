@@ -1,4 +1,4 @@
-import { sameLine, type DebugStep, type SourceLine } from '../simulation/avrDebugger';
+import { sameLine, type DebugStep, type SourceLine, type WatchVariable } from '../simulation/avrDebugger';
 import { useCircuitStore, type SimulationDebug } from '../store/useCircuitStore';
 import type { HardwareDebugAction, HardwareDebugSession } from '../types/electron';
 
@@ -36,6 +36,33 @@ interface DebugNavigation {
   onRemove: (source: SourceLine) => void;
 }
 
+export interface WatchList {
+  items: Omit<WatchVariable, 'value'>[];
+  onChange: (items: WatchList['items']) => void;
+}
+
+function VariableWatch({ list, available }: { list: WatchList; available?: WatchVariable[] }) {
+  const choices = available?.filter((v) => !list.items.some((w) => w.key === v.key));
+  return <section className="ide-watch" aria-label="Variable watch">
+    <strong className="ide-tools-heading">Watch ({list.items.length})</strong>
+    <select aria-label="Add variable to watch" className="ide-select" value="" disabled={!choices?.length}
+      onChange={(e) => {
+        const match = choices?.find((v) => v.key === e.target.value);
+        if (match) list.onChange([...list.items, { key: match.key, name: match.name, scope: match.scope }]);
+      }}>
+      <option value="" disabled>{!available ? 'Pause to inspect values' : choices?.length ? 'Add variable…' : 'No more variables in scope'}</option>
+      {choices?.map((v) => <option key={v.key} value={v.key}>{v.name} · {v.scope}</option>)}
+    </select>
+    {list.items.map(({ key, name, scope }) => {
+      const match = available?.find((v) => v.key === key && v.name === name && v.scope === scope);
+      return <div className="ide-debug-point" key={key}>
+        <code title={scope}>{name} = <strong>{!available ? 'Running…' : match?.value ?? 'Unavailable / out of scope'}</strong></code>
+        <button className="icon-btn" aria-label={`Remove watch ${name}`} onClick={() => list.onChange(list.items.filter((w) => w.key !== key))}>×</button>
+      </div>;
+    })}
+  </section>;
+}
+
 function Breakpoints({ points, sites, onJump, onRemove }: DebugNavigation & {
   points: SourceLine[];
   sites?: SourceLine[];
@@ -54,7 +81,8 @@ function Breakpoints({ points, sites, onJump, onRemove }: DebugNavigation & {
   </>;
 }
 
-export function ArduinoHardwareDebugPanel({ session, breakpoints, onControl, onJump, onRemove }: DebugNavigation & {
+export function ArduinoHardwareDebugPanel({ session, breakpoints, onControl, onJump, onRemove, watches }: DebugNavigation & {
+  watches: WatchList;
   session: HardwareDebugSession;
   breakpoints: SourceLine[];
   onControl: (action: HardwareDebugAction) => void;
@@ -70,6 +98,9 @@ export function ArduinoHardwareDebugPanel({ session, breakpoints, onControl, onJ
       </div>
       <DebugControls paused={!!paused} onRun={onControl} onPause={() => onControl('pause')}
         onStop={() => onControl('stop')} canStepOut={(paused?.frames.length ?? 0) > 1} />
+      <VariableWatch list={watches} available={paused?.variables.map(({ name, value }) => ({
+        key: `frame:${current?.fn}:${name}`, name, value, scope: current?.fn ?? 'local',
+      }))} />
       <Breakpoints points={breakpoints} onJump={onJump} onRemove={onRemove} />
       {!paused && <span className="muted">Breakpoint changes apply when you next resume.</span>}
       {paused && <>
@@ -94,8 +125,9 @@ export function ArduinoHardwareDebugPanel({ session, breakpoints, onControl, onJ
   </>;
 }
 
-export function ArduinoDebugPanel({ session, onJump, onRemove }: DebugNavigation & {
+export function ArduinoDebugPanel({ session, onJump, onRemove, watches }: DebugNavigation & {
   session: SimulationDebug;
+  watches: WatchList;
 }) {
   const start = useCircuitStore((s) => s.startSimulation);
   const stop = useCircuitStore((s) => s.stopSimulation);
@@ -119,6 +151,7 @@ export function ArduinoDebugPanel({ session, onJump, onRemove }: DebugNavigation
           onStop={stop} canStepOut={!!current} />
         {paused && <code>PC {hex(paused.pc, 4)} · SP {hex(paused.sp, 4)}<br />
           {paused.cycles.toLocaleString()} cycles · {(paused.cycles / 16000).toFixed(3)} ms</code>}
+        <VariableWatch list={watches} available={paused?.variables} />
         <Breakpoints points={breakpoints} sites={info.sites} onJump={onJump} onRemove={onRemove} />
         {paused && <>
           <details open>

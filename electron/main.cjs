@@ -12,6 +12,7 @@ const {
   shell,
 } = require('electron');
 const { createArduinoCliService } = require('./arduinoCli.cjs');
+const { createRouter } = require('./freerouting.cjs');
 const { createSketchbook } = require('./sketchbook.cjs');
 const { readSketchSource, readSketchFolder, writeSketchFolder } = require('./sketchFiles.cjs');
 const { sketchFilesError, sketchTextError } = require('../shared/arduinoSketch.mjs');
@@ -19,6 +20,7 @@ const { sketchFilesError, sketchTextError } = require('../shared/arduinoSketch.m
 const APP_SCHEME = 'app';
 const APP_HOST = 'circuit-studio';
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL || '';
+const isMac = process.platform === 'darwin';
 
 // Register custom scheme BEFORE app.whenReady() so ES module workers,
 // IndexedDB, and 3D model loading work identically offline without file:// CORS issues.
@@ -53,11 +55,16 @@ const MIME_TYPES = {
 };
 
 let mainWindow = null;
-let pendingOpenCspPath = null;
+let desktopReady = false;
+let rendererReady = false;
+let pendingRequest = null;
 let hasUnsavedChanges = false;
 let currentProjectTitle = 'Circuit Studio';
 let allowForceClose = false;
+let closePending = false;
+let quitRequested = false;
 let arduinoCli = null;
+const pcbRouter = createRouter();
 
 function extractCspPathFromArgv(argv) {
   for (let i = 1; i < argv.length; i++) {
@@ -84,21 +91,28 @@ function readCspFilePayload(filePath) {
 
 function updateWindowTitle() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  const dirtyMark = hasUnsavedChanges ? ' *' : '';
+  if (isMac) mainWindow.setDocumentEdited(hasUnsavedChanges);
+  const dirtyMark = hasUnsavedChanges && !isMac ? ' *' : '';
   mainWindow.setTitle(`${currentProjectTitle}${dirtyMark} — Circuit Studio`);
 }
 
-function sendOpenCspToWindow(filePath) {
-  if (!filePath) return;
-  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isLoading()) {
-    pendingOpenCspPath = filePath;
+// Finder can open a document before app.ready, or while the app has no
+// windows. Wait for the new renderer to hydrate and subscribe before sending.
+function showWorkspace(request) {
+  if (request) pendingRequest = request;
+  if (!desktopReady) return;
+  if (!mainWindow) {
+    createMainWindow();
     return;
   }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.focus();
+  if (!rendererReady || !pendingRequest) return;
+  const { filePath, action } = pendingRequest;
+  pendingRequest = null;
+  if (action) return mainWindow.webContents.send('menu:action', action);
   try {
-    const payload = readCspFilePayload(filePath);
-    mainWindow.webContents.send('file:open-csp-external', payload);
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
+    mainWindow.webContents.send('file:open-csp-external', readCspFilePayload(filePath));
   } catch (err) {
     dialog.showErrorBox(
       'Unable to Open Project',
@@ -107,29 +121,24 @@ function sendOpenCspToWindow(filePath) {
   }
 }
 
-// Enforce single instance on Windows so double-clicking a .csp opens in the running window
+// Reuse the same workspace for Finder, Explorer and command-line launches.
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  pendingOpenCspPath = extractCspPathFromArgv(process.argv);
+  const filePath = extractCspPathFromArgv(process.argv);
+  if (filePath) pendingRequest = { filePath };
 
   app.on('second-instance', (_event, commandLine) => {
     const cspPath = extractCspPathFromArgv(commandLine);
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    }
-    if (cspPath) {
-      sendOpenCspToWindow(cspPath);
-    }
+    showWorkspace(cspPath ? { filePath: cspPath } : undefined);
   });
 
   // macOS file-open support (harmless on Windows)
   app.on('open-file', (event, filePath) => {
     event.preventDefault();
     if (filePath.toLowerCase().endsWith('.csp')) {
-      sendOpenCspToWindow(filePath);
+      showWorkspace({ filePath });
     }
   });
 }
@@ -174,53 +183,60 @@ function registerAppProtocol() {
 }
 
 function buildAppMenu() {
-  const sendAction = (action) => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('menu:action', action);
-    }
-  };
+  const sendAction = (action) => showWorkspace({ action });
 
+  // File and CAD bindings live in the renderer so a user's overrides take
+  // effect immediately. Keep native text editing, zoom and window shortcuts.
   const template = [
+    ...(isMac ? [{ role: 'appMenu' }] : []),
     {
       label: 'File',
       submenu: [
         {
           label: 'New Project',
-          accelerator: 'CmdOrCtrl+N',
+          ...(isMac && !mainWindow ? { accelerator: 'Command+N' } : {}),
           click: () => sendAction('new'),
         },
         {
           label: 'Open Project (.csp)…',
-          accelerator: 'CmdOrCtrl+O',
+          ...(isMac && !mainWindow ? { accelerator: 'Command+O' } : {}),
           click: () => sendAction('open'),
         },
         { type: 'separator' },
         {
           label: 'Save Project',
-          accelerator: 'CmdOrCtrl+S',
           click: () => sendAction('save'),
         },
         {
           label: 'Save Project As…',
-          accelerator: 'CmdOrCtrl+Shift+S',
           click: () => sendAction('save-as'),
         },
+        { label: 'Version History…', click: () => sendAction('versions') },
+        { label: 'Bill of Materials…', click: () => sendAction('bom') },
+        { label: 'Export Drawing…', click: () => sendAction('export-drawing') },
         { type: 'separator' },
-        { role: 'quit' },
+        { role: isMac ? 'close' : 'quit' },
       ],
     },
     {
       label: 'Edit',
       submenu: [
+        ...(isMac ? [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }] : []),
         { role: 'cut' },
         { role: 'copy' },
         { role: 'paste' },
         { role: 'selectAll' },
+        { type: 'separator' },
+        { label: 'Command Palette…', click: () => sendAction('palette') },
+        { label: 'Keyboard Shortcuts…', click: () => sendAction('shortcuts') },
+        { label: 'New Component…', click: () => sendAction('component-editor') },
       ],
     },
     {
       label: 'View',
       submenu: [
+        { label: 'PCB Layout', click: () => sendAction('pcb') },
+        { type: 'separator' },
         ...(DEV_SERVER_URL ? [{ role: 'reload' }, { role: 'toggleDevTools' }, { type: 'separator' }] : []),
         { role: 'resetZoom' },
         { role: 'zoomIn' },
@@ -229,9 +245,26 @@ function buildAppMenu() {
         { role: 'togglefullscreen' },
       ],
     },
+    ...(isMac ? [{ role: 'windowMenu' }] : []),
+    {
+      role: 'help', label: 'Help',
+      submenu: [{ label: 'Guided Tutorials and Example Projects…', click: () => sendAction('tutorials') }],
+    },
   ];
 
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+function finishClose(confirmed) {
+  if (!closePending || !mainWindow) return;
+  closePending = false;
+  if (!confirmed) {
+    quitRequested = false;
+    return;
+  }
+  allowForceClose = true;
+  if (quitRequested) app.quit();
+  else mainWindow.close();
 }
 
 function createMainWindow() {
@@ -256,6 +289,9 @@ function createMainWindow() {
   });
 
   mainWindow = win;
+  hasUnsavedChanges = allowForceClose = closePending = quitRequested = rendererReady = false;
+  currentProjectTitle = 'Circuit Studio';
+  buildAppMenu();
 
   win.once('ready-to-show', () => {
     updateWindowTitle();
@@ -275,8 +311,10 @@ function createMainWindow() {
 
   // Warn before closing with unsaved changes
   win.on('close', (event) => {
-    if (!hasUnsavedChanges || allowForceClose) return;
+    if (allowForceClose || (!hasUnsavedChanges && !closePending)) return;
     event.preventDefault();
+    if (closePending) return;
+    closePending = true;
 
     dialog
       .showMessageBox(win, {
@@ -290,23 +328,23 @@ function createMainWindow() {
         detail: 'Your unsaved circuit edits will be lost if you close without saving.',
       })
       .then(({ response }) => {
+        if (win !== mainWindow) return;
         if (response === 0) {
           win.webContents.send('menu:action', 'save-and-close');
-        } else if (response === 1) {
-          allowForceClose = true;
-          win.close();
-        }
+        } else finishClose(response === 1);
       })
       .catch(() => {
-        // Keep window open if dialog fails
+        if (win === mainWindow) finishClose(false);
       });
   });
 
   win.on('closed', () => {
     mainWindow = null;
+    if (isMac && !quitRequested) buildAppMenu();
   });
 
-  win.webContents.on('render-process-gone', stopArduinoSessions);
+  win.webContents.on('did-start-loading', () => { rendererReady = false; });
+  win.webContents.on('render-process-gone', stopSessions);
 
   if (DEV_SERVER_URL) {
     void win.loadURL(DEV_SERVER_URL);
@@ -316,6 +354,45 @@ function createMainWindow() {
 }
 
 function registerIpcHandlers() {
+  ipcMain.handle('component:datasheet', (_, value) => {
+    if (typeof value !== 'string' || value.length > 2048) throw new Error('Invalid datasheet link.');
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Use an HTTPS datasheet link.');
+    return shell.openExternal(url.href);
+  });
+
+  ipcMain.handle('pcb:available', () => pcbRouter.available());
+  ipcMain.handle('pcb:route', (_, args) => pcbRouter.route(args));
+  ipcMain.handle('pcb:cancel', () => pcbRouter.cancel());
+  ipcMain.handle('pcb:open', async (_, type) => {
+    if (type !== 'kicad_pcb' && type !== 'ses') throw new Error('Unsupported board file.');
+    const name = type === 'ses' ? 'Specctra session' : 'KiCad PCB';
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: `Import ${name}`, properties: ['openFile'], filters: [{ name, extensions: [type] }],
+    });
+    const filePath = res.filePaths[0];
+    if (res.canceled || !filePath) return null;
+    if (path.extname(filePath).toLowerCase() !== `.${type}`) throw new Error(`Choose a .${type} file.`);
+    if ((await fs.promises.stat(filePath)).size > 16 * 1024 * 1024) throw new Error('Board file exceeds 16 MB.');
+    return { filePath, name: path.basename(filePath), text: await fs.promises.readFile(filePath, 'utf8') };
+  });
+  async function saveExport({ suggestedName, data }, kind, extensions) {
+    const file = path.basename(suggestedName);
+    const ext = path.extname(file).slice(1).toLowerCase();
+    if (!extensions.includes(ext) || !(data instanceof Uint8Array)) {
+      throw new Error(`Unsupported ${kind} export.`);
+    }
+    const res = await dialog.showSaveDialog(mainWindow, {
+      title: `Export ${kind}`, defaultPath: file, filters: [{ name: `${kind} ${ext.toUpperCase()}`, extensions: [ext] }],
+    });
+    if (res.canceled || !res.filePath) return null;
+    const filePath = res.filePath.toLowerCase().endsWith(`.${ext}`) ? res.filePath : `${res.filePath}.${ext}`;
+    await fs.promises.writeFile(filePath, data);
+    return { filePath, name: path.basename(filePath) };
+  }
+  ipcMain.handle('pcb:save', (_, args) => saveExport(args, 'PCB', ['dsn', 'zip', 'glb', 'stl', 'drl']));
+  ipcMain.handle('project:export', (_, args) => saveExport(args, 'project file', ['csv', 'svg', 'png', 'pdf']));
+
   ipcMain.handle('dialog:open-csp', async () => {
     const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
     const res = await dialog.showOpenDialog(parent, {
@@ -615,18 +692,14 @@ function registerIpcHandlers() {
     arduinoCli.coreUninstall(id, sendIdeLog)
   );
 
-  ipcMain.handle('file:consume-pending-csp', async () => {
-    if (!pendingOpenCspPath) return null;
-    const p = pendingOpenCspPath;
-    pendingOpenCspPath = null;
-    try {
-      return readCspFilePayload(p);
-    } catch {
-      return null;
-    }
+  ipcMain.on('app:renderer-ready', ({ sender }) => {
+    if (sender !== mainWindow?.webContents) return;
+    rendererReady = true;
+    if (pendingRequest) showWorkspace();
   });
 
-  ipcMain.on('app:set-dirty-state', (_event, payload) => {
+  ipcMain.on('app:set-dirty-state', ({ sender }, payload) => {
+    if (sender !== mainWindow?.webContents) return;
     hasUnsavedChanges = Boolean(payload?.dirty);
     if (typeof payload?.projectName === 'string' && payload.projectName.trim()) {
       currentProjectTitle = payload.projectName.trim();
@@ -634,15 +707,13 @@ function registerIpcHandlers() {
     updateWindowTitle();
   });
 
-  ipcMain.on('app:confirm-close', () => {
-    allowForceClose = true;
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.close();
-    }
+  ipcMain.on('app:confirm-close', ({ sender }, saved) => {
+    if (sender === mainWindow?.webContents) finishClose(saved === true);
   });
 }
 
-function stopArduinoSessions() {
+function stopSessions() {
+  pcbRouter.cancel();
   arduinoCli?.cancelBuild();
   arduinoCli?.stopDebugger();
   arduinoCli?.stopSerialMonitor();
@@ -655,21 +726,18 @@ if (gotLock) {
       registerAppProtocol();
     }
     registerIpcHandlers();
-    buildAppMenu();
-    createMainWindow();
+    desktopReady = true;
+    showWorkspace();
 
-    app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
-        createMainWindow();
-      }
-    });
+    app.on('activate', () => showWorkspace());
   });
 
-  app.on('before-quit', stopArduinoSessions);
+  app.on('before-quit', () => { quitRequested = true; });
+  app.on('will-quit', stopSessions);
 
   app.on('window-all-closed', () => {
-    stopArduinoSessions();
-    if (process.platform !== 'darwin') {
+    stopSessions();
+    if (!isMac) {
       app.quit();
     }
   });

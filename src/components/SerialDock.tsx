@@ -2,12 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import { useCircuitStore } from '../store/useCircuitStore';
 import { LINE_ENDINGS, readIdePreferences } from '../utils/idePreferences';
 import { ChevronDownIcon, TerminalIcon } from './Icons';
+import { useTutorialHint } from './tutorialHint';
 
 export function SerialDock({
   onSendSerial,
 }: {
   onSendSerial?: (instanceId: string, text: string) => void;
 }) {
+  const { highlight } = useTutorialHint();
   const circuit = useCircuitStore((s) => s.circuit);
   const library = useCircuitStore((s) => s.library);
   const selectedInstanceId = useCircuitStore((s) => s.selectedInstanceId);
@@ -87,6 +89,7 @@ export function SerialDock({
         </pre>
         <div className="serial-input-row">
           <input
+            {...highlight('serial-input')}
             value={serialInput}
             onChange={(e) => setSerialInput(e.target.value)}
             onKeyDown={(e) => {

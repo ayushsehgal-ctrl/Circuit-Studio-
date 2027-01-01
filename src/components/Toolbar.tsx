@@ -1,26 +1,29 @@
-import { useRef } from 'react';
 import { WIRE_COLORS, serialMonitorVisible, useCircuitStore } from '../store/useCircuitStore';
-import { readFileAsUint8Array } from '../utils/download';
-import {
-  loadCspBytesIntoStore,
-  openProjectCspNative,
-  saveProjectCsp,
-} from '../utils/projectFiles';
+import { shortcutLabel, shortcutTitle, useShortcuts } from '../store/useShortcuts';
+import { commands, type CommandId } from '../utils/commands';
+import { useTutorialHint } from './tutorialHint';
 import {
   BoltIcon,
+  BookIcon,
+  CopyIcon,
   CubeIcon,
+  ExportIcon,
   FilePlusIcon,
   FolderOpenIcon,
+  HistoryIcon,
+  MaterialsIcon,
   MoonIcon,
   PackageIcon,
   PanelLeftIcon,
   PanelRightIcon,
+  PasteIcon,
   PauseIcon,
   PlayIcon,
   RedoIcon,
   ResetIcon,
   RotateIcon,
   SaveIcon,
+  SearchIcon,
   SparklesIcon,
   StopIcon,
   SunIcon,
@@ -29,21 +32,18 @@ import {
   UndoIcon,
 } from './Icons';
 
-export function Toolbar({
-  onOpenImportCsc,
-  onOpenImportModel,
-}: {
-  onOpenImportCsc: () => void;
-  onOpenImportModel: () => void;
-}) {
+export function Toolbar({ run }: { run: (id: CommandId) => void }) {
+  const { highlight } = useTutorialHint();
+  const keys = useShortcuts((s) => s.keys);
   const projectName = useCircuitStore((s) => s.projectName);
   const viewMode = useCircuitStore((s) => s.arduinoIdeInstanceId ? null : s.viewMode);
   const wireColor = useCircuitStore((s) => s.wireColor);
-  const selectedInstanceId = useCircuitStore((s) => s.selectedInstanceId);
-  const selectedWireId = useCircuitStore((s) => s.selectedWireId);
+  const selected = useCircuitStore(commands.copy.enabled);
+  const canRotate = useCircuitStore(commands.rotate.enabled);
+  const canPaste = useCircuitStore(commands.paste.enabled);
   const pendingWireStart = useCircuitStore((s) => s.pendingWireStart);
-  const canUndo = useCircuitStore((s) => s.past.length > 0);
-  const canRedo = useCircuitStore((s) => s.future.length > 0);
+  const canUndo = useCircuitStore(commands.undo.enabled);
+  const canRedo = useCircuitStore(commands.redo.enabled);
   const simulationRunning = useCircuitStore((s) => s.simulationRunning);
   const simulationPaused = useCircuitStore((s) => s.simulationPaused);
   const theme = useCircuitStore((s) => s.theme);
@@ -53,39 +53,12 @@ export function Toolbar({
   const isDirty = useCircuitStore((s) => s.editRevision !== s.savedRevision);
 
   const setProjectName = useCircuitStore((s) => s.setProjectName);
-  const setViewMode = useCircuitStore((s) => s.setViewMode);
   const setWireColor = useCircuitStore((s) => s.setWireColor);
-  const toggleTheme = useCircuitStore((s) => s.toggleTheme);
-  const toggleLibrary = useCircuitStore((s) => s.toggleLibrary);
-  const toggleInspector = useCircuitStore((s) => s.toggleInspector);
-  const toggleSerial = useCircuitStore((s) => s.toggleSerial);
-  const startSimulation = useCircuitStore((s) => s.startSimulation);
-  const pauseSimulation = useCircuitStore((s) => s.pauseSimulation);
-  const stopSimulation = useCircuitStore((s) => s.stopSimulation);
-  const resetSimulation = useCircuitStore((s) => s.resetSimulation);
-  const undo = useCircuitStore((s) => s.undo);
-  const redo = useCircuitStore((s) => s.redo);
-  const rotateInstance = useCircuitStore((s) => s.rotateInstance);
-  const deleteSelection = useCircuitStore((s) => s.deleteSelection);
-  const cancelPendingWire = useCircuitStore((s) => s.cancelPendingWire);
-  const newProject = useCircuitStore((s) => s.newProject);
-  const loadStarterDemo = useCircuitStore((s) => s.loadStarterDemo);
 
-  const openFileRef = useRef<HTMLInputElement | null>(null);
-
-  async function handleOpenClick() {
-    const handledNatively = await openProjectCspNative();
-    if (!handledNatively) {
-      openFileRef.current?.click();
-    }
-  }
-
-  async function handleOpenCsp(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    const bytes = await readFileAsUint8Array(file);
-    await loadCspBytesIntoStore(bytes, null);
+  function action(id: CommandId, title?: string) {
+    const target = id === 'run' && simulationRunning ? 'pause' : id;
+    const visible = id !== viewMode && !(id === 'run' && !viewMode);
+    return { onClick: () => run(id), title: shortcutTitle(keys, id, title), ...(visible && highlight(target)) };
   }
 
   return (
@@ -110,43 +83,44 @@ export function Toolbar({
       <div className="toolbar-group" role="group" aria-label="Project files">
         <button
           className="cad-icon-btn"
-          onClick={newProject}
-          title="New empty project"
+          {...action('new', 'New empty project')}
           aria-label="New project"
         >
           <FilePlusIcon size={14} />
         </button>
         <button
           className="cad-icon-btn"
-          onClick={loadStarterDemo}
-          title="Load starter circuit"
+          {...action('starter')}
           aria-label="Load starter circuit"
         >
           <SparklesIcon size={14} />
         </button>
+        <button className="cad-icon-btn" {...action('tutorials')} aria-label="Tutorials and example projects" aria-haspopup="dialog">
+          <BookIcon size={15} />
+        </button>
         <button
           className="cad-icon-btn"
-          onClick={() => void handleOpenClick()}
-          title="Open .csp project (Ctrl+O)"
+          {...action('open')}
           aria-label="Open project"
         >
           <FolderOpenIcon size={14} />
         </button>
         <button
           className={`cad-icon-btn ${isDirty ? 'has-dot' : ''}`}
-          onClick={() => void saveProjectCsp({ saveAs: false })}
-          title={isDirty ? 'Save .csp project — unsaved changes (Ctrl+S)' : 'Save .csp project (Ctrl+S)'}
+          {...action('save', isDirty ? 'Save .csp project — unsaved changes' : 'Save .csp project')}
           aria-label="Save project"
         >
           <SaveIcon size={14} />
         </button>
-        <input
-          ref={openFileRef}
-          type="file"
-          accept=".csp,.zip"
-          style={{ display: 'none' }}
-          onChange={handleOpenCsp}
-        />
+        <button className="cad-icon-btn" {...action('versions')} aria-label="Version history" aria-haspopup="dialog">
+          <HistoryIcon />
+        </button>
+        <button className="cad-icon-btn" {...action('bom')} aria-label="Bill of materials" aria-haspopup="dialog">
+          <MaterialsIcon />
+        </button>
+        <button className="cad-icon-btn" {...action('export-drawing')} aria-label="Export drawing" aria-haspopup="dialog">
+          <ExportIcon />
+        </button>
       </div>
 
       <div className="toolbar-divider" />
@@ -155,16 +129,14 @@ export function Toolbar({
       <div className="toolbar-group" role="group" aria-label="Import components">
         <button
           className="cad-icon-btn"
-          onClick={onOpenImportCsc}
-          title="Import .csc component package"
+          {...action('import-csc')}
           aria-label="Import .csc component"
         >
           <PackageIcon size={14} />
         </button>
         <button
           className="cad-icon-btn"
-          onClick={onOpenImportModel}
-          title="Import 3D model (.glb / .obj / .stl)"
+          {...action('import-model', 'Import 3D model (GLB + optional joint JSON, glTF, OBJ or STL)')}
           aria-label="Import 3D model"
         >
           <CubeIcon size={14} />
@@ -178,8 +150,7 @@ export function Toolbar({
         <button
           className="cad-icon-btn"
           disabled={!canUndo}
-          onClick={undo}
-          title="Undo (Ctrl+Z)"
+          {...action('undo')}
           aria-label="Undo"
         >
           <UndoIcon size={14} />
@@ -187,11 +158,19 @@ export function Toolbar({
         <button
           className="cad-icon-btn"
           disabled={!canRedo}
-          onClick={redo}
-          title="Redo (Ctrl+Shift+Z)"
+          {...action('redo')}
           aria-label="Redo"
         >
           <RedoIcon size={14} />
+        </button>
+        {viewMode === 'pcb' ? (
+          <button className="btn small" {...action('schematic')}>Schematic</button>
+        ) : <>
+        <button className="cad-icon-btn" disabled={!selected} {...action('copy')} aria-label="Copy selection">
+          <CopyIcon />
+        </button>
+        <button className="cad-icon-btn" disabled={!canPaste} {...action('paste')} aria-label="Paste selection">
+          <PasteIcon />
         </button>
 
         <label className="wire-color-picker" title="Active wire color">
@@ -215,8 +194,7 @@ export function Toolbar({
         {pendingWireStart && (
           <button
             className="btn tiny warning"
-            onClick={cancelPendingWire}
-            title="Cancel pending wire (Esc)"
+            {...action('cancelWire')}
           >
             Cancel Wire
           </button>
@@ -224,23 +202,29 @@ export function Toolbar({
 
         <button
           className="cad-icon-btn"
-          disabled={!selectedInstanceId}
-          onClick={() => selectedInstanceId && rotateInstance(selectedInstanceId, 90)}
-          title="Rotate selected component +90° (R)"
+          disabled={!canRotate}
+          {...action('rotate')}
           aria-label="Rotate 90 degrees"
         >
           <RotateIcon size={14} />
         </button>
         <button
           className="cad-icon-btn danger-hover"
-          disabled={!selectedInstanceId && !selectedWireId}
-          onClick={deleteSelection}
-          title="Delete selected item (Del)"
+          disabled={!selected}
+          {...action('delete')}
           aria-label="Delete selection"
         >
           <TrashIcon size={14} />
         </button>
+        </>}
       </div>
+
+      <div className="toolbar-spacer" />
+
+      <button className="btn command-trigger" {...action('palette')} aria-label="Command palette" aria-haspopup="dialog">
+        <SearchIcon size={13} /><span>Commands</span>
+        {!!keys.palette.length && <kbd>{shortcutLabel(keys.palette[0])}</kbd>}
+      </button>
 
       <div className="toolbar-spacer" />
 
@@ -249,8 +233,7 @@ export function Toolbar({
         {simulationRunning ? (
           <button
             className="btn sim-cta active"
-            onClick={pauseSimulation}
-            title="Pause simulation"
+            {...action('run', 'Pause simulation')}
           >
             <PauseIcon size={13} />
             <span>Pause</span>
@@ -258,8 +241,7 @@ export function Toolbar({
         ) : (
           <button
             className="btn sim-cta"
-            onClick={() => startSimulation()}
-            title={simulationPaused ? 'Resume simulation' : 'Run DC & Arduino simulation'}
+            {...action('run', simulationPaused ? 'Resume simulation' : 'Run circuit & Arduino simulation')}
           >
             <PlayIcon size={13} />
             <span>{simulationPaused ? 'Resume' : 'Run'}</span>
@@ -267,9 +249,8 @@ export function Toolbar({
         )}
         <button
           className="cad-icon-btn"
-          onClick={resetSimulation}
+          {...action('reset', 'Reset time, components, Arduino and serial logs')}
           disabled={!simulationRunning && !simulationPaused}
-          title="Reset Arduino MCU and Serial Monitor"
           aria-label="Reset simulation"
         >
           <ResetIcon size={14} />
@@ -277,8 +258,7 @@ export function Toolbar({
         {(simulationRunning || simulationPaused) && (
           <button
             className="cad-icon-btn danger-hover"
-            onClick={stopSimulation}
-            title="Stop simulation"
+            {...action('stop')}
             aria-label="Stop simulation"
           >
             <StopIcon size={13} />
@@ -291,13 +271,12 @@ export function Toolbar({
       {/* View Mode & Panel Toggles */}
       <div className="toolbar-group" role="group" aria-label="Workspace layout">
         <div className="segmented-control">
-          {(['split', '2d', '3d'] as const).map((mode) => (
+          {(['split', '2d', '3d', 'pcb'] as const).map((mode) => (
             <button
               key={mode}
               className={`seg-btn ${viewMode === mode ? 'active' : ''}`}
               aria-pressed={viewMode === mode}
-              onClick={() => setViewMode(mode)}
-              title={`Switch to ${mode === 'split' ? 'Split 2D/3D' : mode.toUpperCase()} view`}
+              {...action(mode, `Switch to ${mode === 'split' ? 'Split 2D/3D' : mode.toUpperCase()} view`)}
             >
               {mode === 'split' ? 'Split' : mode.toUpperCase()}
             </button>
@@ -306,8 +285,7 @@ export function Toolbar({
 
         <button
           className={`cad-icon-btn ${libraryOpen ? 'active' : ''}`}
-          onClick={toggleLibrary}
-          title={libraryOpen ? 'Hide Library panel' : 'Show Library panel'}
+          {...action('library', libraryOpen ? 'Hide Library panel' : 'Show Library panel')}
           aria-label="Toggle Library panel"
         >
           <PanelLeftIcon size={14} />
@@ -315,8 +293,7 @@ export function Toolbar({
 
         <button
           className={`cad-icon-btn ${inspectorOpen ? 'active' : ''}`}
-          onClick={toggleInspector}
-          title={inspectorOpen ? 'Hide Properties panel' : 'Show Properties panel'}
+          {...action('inspector', inspectorOpen ? 'Hide Properties panel' : 'Show Properties panel')}
           aria-label="Toggle Properties panel"
         >
           <PanelRightIcon size={14} />
@@ -324,8 +301,7 @@ export function Toolbar({
 
         <button
           className={`cad-icon-btn ${serialOpen ? 'active' : ''}`}
-          onClick={toggleSerial}
-          title={serialOpen ? 'Hide Serial Monitor' : 'Show Serial Monitor'}
+          {...action('serial', serialOpen ? 'Hide Serial Monitor' : 'Show Serial Monitor')}
           aria-label="Toggle Serial Monitor"
           aria-pressed={serialOpen}
         >
@@ -334,8 +310,7 @@ export function Toolbar({
 
         <button
           className="cad-icon-btn"
-          onClick={toggleTheme}
-          title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+          {...action('theme', theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme')}
           aria-label="Toggle color theme"
         >
           {theme === 'dark' ? <SunIcon size={14} /> : <MoonIcon size={14} />}

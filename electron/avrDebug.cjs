@@ -3,6 +3,7 @@
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const path = require('node:path');
+const { addAvrVariables } = require('./avrVariables.cjs');
 
 // Keep these flags local to simulator builds. Link-time inlining can otherwise
 // remove entire sketch tabs (and their line numbers) from the Uno's ELF.
@@ -69,7 +70,16 @@ async function readAvrDebugInfo(profile, board, buildDir, sketchDir, files, sket
   const { stdout } = await promisify(execFile)(bin, ['-t', '-d', '-l', '-C', elf], {
     windowsHide: true, timeout: 15000, maxBuffer: 8 * 1024 * 1024,
   });
-  return parseAvrListing(stdout, sketchDir, files, sketchName);
+  const info = parseAvrListing(stdout, sketchDir, files, sketchName);
+  try {
+    const dwarf = await promisify(execFile)(bin, ['-Wi', '-Wo', elf], {
+      windowsHide: true, timeout: 15000, maxBuffer: 12 * 1024 * 1024,
+    });
+    return addAvrVariables(info, dwarf.stdout);
+  } catch {
+    // Older toolchains or very large debug sections: keep breakpoints and raw SRAM globals.
+    return info;
+  }
 }
 
 module.exports = { avrDebugFlags, readAvrDebugInfo, parseAvrListing };

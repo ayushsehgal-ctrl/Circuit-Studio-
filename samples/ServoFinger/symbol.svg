@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 134 36.05" width="134" height="36.05">
+  <title>Servo finger, top view</title>
+  <g stroke="#243041" stroke-linejoin="round">
+    <rect x=".5" y=".5" width="43" height="35" rx="3" fill="#acbdcd"/>
+    <path stroke-width="3.6" stroke-linecap="round" d="M5 4h.1M5 32h.1M39 4h.1M39 32h.1"/>
+    <rect x="1" y="5.5" width="7" height="25" rx="1" fill="#1b2330"/>
+    <rect x="11" y="6" width="24" height="24" rx="3" fill="#455264"/>
+    <path stroke-width="1.6" d="M15 12v12m3-12v12m3-12v12m3-12v12"/>
+    <path fill="#eef4fd" d="M34 8h30l12 1v18l-12 1H34ZM76 9h18l14 1v16l-14 1H76Zm32 1h17a8 8 0 0 1 0 16h-17Z"/>
+    <g fill="#2e3848">
+      <rect x="28" y="5" width="12" height="26" rx="2.5"/>
+      <rect x="70.5" y="7" width="11" height="22" rx="2.5"/>
+      <rect x="103" y="8" width="10" height="20" rx="2.5"/>
+      <rect x="43" y="12" width="24" height="12" rx="3"/>
+      <rect x="84" y="12" width="16" height="12" rx="3"/>
+      <rect x="116" y="12" width="15" height="12" rx="5"/>
+    </g>
+    <path stroke="#56657a" stroke-width="1.4" d="M46 14v8m3-8v8m3-8v8m3-8v8m3-8v8m3-8v8m3-8v8m23-8v8m3-8v8m4-8v8m3-8v8m23-8v8m3-8v8m3-8v8"/>
+    <path fill="#ff9028" d="M28 6h12v2H28zm0 22h12v2H28z"/>
+    <path fill="#18d9b5" d="M71 8h10v2H71zm0 18h10v2H71z"/>
+    <path fill="#49acff" d="M103 9h10v2h-10zm0 16h10v2h-10z"/>
+  </g>
+  <g fill="#f8fafc" font-family="monospace" font-size="4" text-anchor="middle" font-weight="bold">
+    <text x="34" y="19.5">S1</text>
+    <text x="76" y="19.5">S2</text>
+    <text x="108" y="19.5">S3</text>
+  </g>
+</svg>

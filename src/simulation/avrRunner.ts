@@ -25,6 +25,7 @@ import {
 import { parseIntelHex } from './intelHex';
 
 export const ARDUINO_UNO_FREQ_HZ = 16_000_000;
+const CYCLES_PER_US = ARDUINO_UNO_FREQ_HZ / 1_000_000;
 const ATMEGA328P_SRAM_BYTES = 2048;
 
 interface PinDutyAccumulator {
@@ -32,6 +33,9 @@ interface PinDutyAccumulator {
   lastHigh: boolean;
   highCycles: number;
   transitions: number;
+  riseCycle?: number;
+  servoPeriod?: boolean;
+  servoPulseUs?: number;
 }
 
 /**
@@ -58,6 +62,7 @@ export class AvrRunner {
   private serialBuffer = '';
 
   onSerialOutput: ((text: string) => void) | null = null;
+  onPullUpsChanged?: () => void;
 
   constructor(hexText: string) {
     const parsed = parseIntelHex(hexText);
@@ -106,7 +111,8 @@ export class AvrRunner {
 
     const attachPortTracker = (portName: AvrPortName, port: AVRIOPort) => {
       const pinsOnPort = ARDUINO_UNO_PIN_MAP.filter((p) => p.port === portName);
-      port.addListener(() => {
+      let pullUps = 0;
+      port.addListener((value) => {
         const now = this.cpu.cycles;
         for (const mapping of pinsOnPort) {
           const acc = this.dutyAcc[mapping.pinId];
@@ -119,9 +125,31 @@ export class AvrRunner {
             acc.lastCycle = now;
           }
           if (isHigh !== acc.lastHigh) {
+            // A high pulse can straddle two snapshots. Time edges on the AVR
+            // clock and require a servo frame, excluding fast analogWrite PWM.
+            if (isHigh) {
+              const period = acc.riseCycle === undefined ? 0 : (now - acc.riseCycle) / CYCLES_PER_US;
+              acc.servoPeriod = period >= 15_000 && period <= 25_000;
+              acc.riseCycle = now;
+              if (!acc.servoPeriod) acc.servoPulseUs = undefined;
+            } else if (acc.servoPeriod && acc.riseCycle !== undefined) {
+              const us = Math.round((now - acc.riseCycle) / CYCLES_PER_US);
+              acc.servoPulseUs = us >= 500 && us <= 2500 ? us : undefined;
+            }
             acc.lastHigh = isHigh;
             acc.transitions += 1;
           }
+          if (state === PinState.Input || state === PinState.InputPullUp) {
+            acc.riseCycle = undefined;
+            acc.servoPulseUs = undefined;
+          }
+        }
+        // PORT bits only enable pull-ups on inputs. PWM and other output
+        // edges must not trigger an extra circuit solve on every transition.
+        const next = value & ~this.cpu.data[port.portConfig.DDR];
+        if (next !== pullUps) {
+          pullUps = next;
+          this.onPullUpsChanged?.();
         }
       });
     };
@@ -159,11 +187,14 @@ export class AvrRunner {
   /**
    * Sets external digital input levels (e.g. from switches / external pull resistors in the DC solver).
    */
-  setExternalInputs(inputs: Record<string, boolean>): void {
+  setExternalInputs(inputs: Record<string, boolean>, voltages?: Record<string, number>): void {
     for (const [pinId, high] of Object.entries(inputs)) {
       const mapping = ARDUINO_PIN_BY_ID[pinId];
       if (!mapping) continue;
       this.portsByName[mapping.port].setPin(mapping.bit, high);
+      if (voltages && mapping.port === 'C') {
+        this.adc.channelValues[mapping.bit] = Math.min(5, Math.max(0, voltages[pinId] - voltages.gnd1));
+      }
     }
   }
 
@@ -209,9 +240,10 @@ export class AvrRunner {
 
   /**
    * Samples all Arduino Uno GPIO pin states and PWM duty cycles over the window
-   * since the previous snapshot, then resets the measurement window.
+   * since the previous snapshot. Substeps can read instantaneous levels
+   * without closing the PWM window used by the UI and servo meters.
    */
-  captureSnapshot(): ArduinoPinSnapshot {
+  captureSnapshot(closeWindow = true): ArduinoPinSnapshot {
     const now = this.cpu.cycles;
     const windowCycles = Math.max(1, now - this.windowStartCycle);
     const pins: Record<string, ArduinoPinDrive> = {};
@@ -236,7 +268,7 @@ export class AvrRunner {
         pins[mapping.pinId] = { mode: 'input', duty: 0, high: false };
       } else if (state === PinState.InputPullUp) {
         pins[mapping.pinId] = { mode: 'input-pullup', duty: 1, high: true };
-      } else if (hadPwmToggle) {
+      } else if (closeWindow && hadPwmToggle) {
         pins[mapping.pinId] = {
           mode: 'pwm',
           duty: rawDuty,
@@ -251,14 +283,22 @@ export class AvrRunner {
         };
       }
 
-      // Reset accumulator for next window
-      acc.highCycles = 0;
-      acc.transitions = 0;
+      // Drop the command if the transmitter stops sending frames.
+      if (acc.servoPulseUs !== undefined && acc.riseCycle !== undefined &&
+          now - acc.riseCycle < 50_000 * CYCLES_PER_US) {
+        pins[mapping.pinId].servoPulseUs = acc.servoPulseUs;
+      }
+
+      // Reset only the windowed duty measurement, not servo edge timing.
+      if (closeWindow) {
+        acc.highCycles = 0;
+        acc.transitions = 0;
+      }
       acc.lastCycle = now;
       acc.lastHigh = state === PinState.High;
     }
 
-    this.windowStartCycle = now;
+    if (closeWindow) this.windowStartCycle = now;
 
     return {
       pins,

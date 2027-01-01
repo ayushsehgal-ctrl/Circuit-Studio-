@@ -23,6 +23,7 @@ import { validateCompanionFile } from '../utils/modelLoader';
 import { decodeUtf8, mimeTypeForModelFormat, readSafeZip } from './zipSecurity';
 
 export interface ExportProjectInput {
+  projectId?: string;
   projectName: string;
   circuit: CircuitData;
   library: Record<string, ComponentDefinition>;
@@ -140,6 +141,7 @@ export async function exportProjectToCsp(
   const manifest: ProjectManifest = {
     format: 'circuit-studio-project',
     schemaVersion: '1.0.0',
+    projectId: input.projectId,
     name: input.projectName.trim() || 'Untitled Circuit',
     createdAt: input.createdAt ?? now,
     updatedAt: now,

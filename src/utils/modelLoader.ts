@@ -2,7 +2,8 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
-import type { ModelFormat, Vec3 } from '../types/circuit';
+import type { ModelFormat, ServoRig, Vec3 } from '../types/circuit';
+import type { ServoReading } from '../simulation/servo';
 import {
   ALLOWED_COMPANION_EXTENSIONS,
   ALLOWED_MODEL_EXTENSIONS,
@@ -454,6 +455,36 @@ export async function parseModelFromBytes(
     },
     center: { x: centerVec.x, y: centerVec.y, z: centerVec.z },
     format,
+  };
+}
+
+/** Rendering and mechanical proxies must resolve exactly the same GLB nodes. */
+export function servoHinges(root: THREE.Object3D, rig: ServoRig) {
+  const nodes = new Map<string, THREE.Object3D | null>();
+  root.traverse((part) => {
+    if (part instanceof THREE.Mesh) part.castShadow = part.receiveShadow = true;
+    // GLTFLoader preserves the original node name before making it unique.
+    const name = part.userData.name ?? part.name;
+    if (name) nodes.set(name, nodes.has(name) ? null : part);
+  });
+  return rig.joints.map(({ node, axis }) => {
+    const part = nodes.get(node);
+    if (part === null) throw new Error(`Multiple GLB nodes are named “${node}”. Give each hinge a unique name.`);
+    if (!part) throw new Error(`No GLB node named “${node}”. Check the spelling and case of the hinge name.`);
+    return { part, rest: part.quaternion.clone(), axis: new THREE.Vector3(axis.x, axis.y, axis.z).normalize() };
+  });
+}
+
+/** Bind once per imported instance. Rotations are absolute offsets from the
+ * authored local pose, so a parent's bend carries all its descendants. */
+export function bindServoRig(root: THREE.Object3D, rig: ServoRig) {
+  const hinges = servoHinges(root, rig);
+  return (readings?: (Pick<ServoReading, 'angleDeg'> | null)[]) => {
+    hinges.forEach(({ part, rest, axis }, index) => {
+      part.quaternion.copy(rest);
+      const reading = readings?.[index];
+      if (reading) part.rotateOnAxis(axis, THREE.MathUtils.degToRad(reading.angleDeg));
+    });
   };
 }
 

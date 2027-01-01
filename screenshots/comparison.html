@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Circuit Studio UI Redesign — Before &amp; After</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 24px;
+      background: #070b14;
+      color: #f1f5f9;
+      font-family: Inter, system-ui, -apple-system, sans-serif;
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 20px;
+    }
+    p.sub {
+      margin: 0 0 20px;
+      color: #94a3b8;
+      font-size: 13px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(560px, 1fr));
+      gap: 18px;
+    }
+    figure {
+      margin: 0;
+      background: #0d1321;
+      border: 1px solid #293854;
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    figcaption {
+      padding: 10px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      border-bottom: 1px solid #1c2840;
+      color: #e2e8f0;
+    }
+    img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+  </style>
+</head>
+<body>
+  <h1>Circuit Studio UI Redesign — Before &amp; After</h1>
+  <p class="sub">Obstacle-avoiding 2D wiring, upgraded 3D workbench &amp; models, dark/light themes, grouped icon toolbar, collapsible sidebars, resizable split panes, and tidy starter layout.</p>
+  <div class="grid">
+    <figure>
+      <figcaption>Before — Original UI (overlapping wires, tangled 3D arches, ungrouped toolbar)</figcaption>
+      <img src="before.jpeg" alt="Before redesign" />
+    </figure>
+    <figure>
+      <figcaption>After — High-Contrast Dark Theme (obstacle-avoiding 2D wires, low 3D jumpers, grouped toolbar)</figcaption>
+      <img src="after-dark.jpeg" alt="After redesign dark theme" />
+    </figure>
+    <figure>
+      <figcaption>After — Live Arduino Simulation Running (D1 Blink + D2 PWM + Serial Monitor)</figcaption>
+      <img src="after-running.jpeg" alt="After redesign running simulation" />
+    </figure>
+    <figure>
+      <figcaption>After — Light Theme Option</figcaption>
+      <img src="after-light.jpeg" alt="After redesign light theme" />
+    </figure>
+  </div>
+</body>
+</html>

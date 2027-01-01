@@ -142,7 +142,11 @@ C:\Core\Led.cpp:1
 C:\Build\My_Sketch/Led.cpp:1 (discriminator 4)
  852: 81 11         cpse r24, r1`;
   const files = [{ name: 'My_Sketch.ino', text: '\nline' }, { name: 'Led.cpp', text: 'line' }];
-  expect(parseAvrListing(listing, 'C:\\Build\\My_Sketch', files, 'My Sketch.ino')).toEqual({
+  const windows = parseAvrListing(listing, 'C:\\Build\\My_Sketch', files, 'My Sketch.ino');
+  const sketch = '/private/var/folders/cs-ino-1/My_Sketch';
+  const mac = listing.replaceAll('C:\\Build\\My_Sketch', sketch).replace('C:\\Core\\', '/Users/me/Library/Application Support/Arduino/');
+  expect(parseAvrListing(mac, sketch, files, 'My Sketch.ino')).toEqual(windows);
+  expect(windows).toEqual({
     sites: [
       { name: 'My Sketch.ino', line: 2, fn: 'setup', address: 0x84a, end: 0x850 },
       { name: 'Led.cpp', line: 1, fn: 'setLed(bool)', address: 0x852, end: 0x854 },

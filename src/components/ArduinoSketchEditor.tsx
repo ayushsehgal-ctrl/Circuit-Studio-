@@ -8,6 +8,7 @@ import {
   type SketchFile,
 } from '../../shared/arduinoSketch.mjs';
 import { useCircuitStore } from '../store/useCircuitStore';
+import { shortcutLabel } from '../store/useShortcuts';
 import type { SourceLine } from '../simulation/avrDebugger';
 import type { CompilerDiagnostic } from '../types/electron';
 import type { IdePreferences } from '../utils/idePreferences';
@@ -280,7 +281,7 @@ export function ArduinoSketchEditor({
         </button>
         <div className="toolbar-spacer" />
         <button
-          className="ide-tab-btn" title="Auto format active file (Ctrl+T)" disabled={!editor}
+          className="ide-tab-btn" title={shortcutLabel('Auto format active file (Ctrl+T)')} disabled={!editor}
           onClick={() => editor && void formatDocument(editor)}
         >Format</button>
         <button className="ide-tab-btn" title="Rename active file (F2)" onClick={() => setDialog('rename')}>Rename</button>

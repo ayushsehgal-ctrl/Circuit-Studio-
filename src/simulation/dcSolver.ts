@@ -1,9 +1,11 @@
-import type {
-  CircuitData,
-  ComponentDefinition,
-  BuiltinComponentType,
-} from '../types/circuit';
-import { buildNetlist, pinKey, UnionFind } from './netlist';
+import type { CircuitData, ComponentDefinition } from '../types/circuit';
+import { displayText, SEGMENTS } from '../data/display';
+import { buildNetlist, type classifyComponent, pinKey, SourceVoltages, UnionFind } from './netlist';
+import { readServo, servoRigFor, servoSupplyIssue, type ServoReading } from './servo';
+import type { Motion } from './mechanics/settings';
+import { stampTransistor, transistorReading, type Region, type Stamps, type Transistor } from './transistor';
+import { benchSupply, generator, regulation, type LabSource, type Regulation } from './instruments';
+import { lightSensor, motorDriver, potentiometer, rangefinder, relay, thermometer, type ModuleModel } from './moduleModels';
 export { classifyComponent, pinKey } from './netlist';
 import {
   ARDUINO_UNO_PIN_MAP,
@@ -14,6 +16,11 @@ import {
 export interface SolveCircuitOptions {
   /** Live GPIO/PWM pin snapshots from running Arduino Uno instances, keyed by instanceId */
   arduinoPins?: Record<string, ArduinoPinSnapshot>;
+  /** Absent for a steady-state DC analysis. Zero re-evaluates an edit at the same time. */
+  transient?: { stepMs: number; previous?: SimulationResult | null };
+  /** Reused only while the circuit and its definitions are unchanged. */
+  netlist?: ReturnType<typeof buildNetlist>;
+  openFaults?: ReadonlySet<string>;
 }
 
 export type SimulationWarningCode =
@@ -22,6 +29,8 @@ export type SimulationWarningCode =
   | 'open-circuit'
   | 'limit-exceeded'
   | 'not-simulated'
+  | 'no-convergence'
+  | 'burnt-out'
   | 'reverse-bias';
 
 export type SimulationWarningSeverity = 'error' | 'warning' | 'info';
@@ -37,7 +46,7 @@ export interface SimulationWarning {
 export interface ComponentSimResult {
   instanceId: string;
   label: string;
-  kind: BuiltinComponentType | 'unsupported';
+  kind: ReturnType<typeof classifyComponent>;
   simulated: boolean;
   /** Voltage across primary terminals in Volts (e.g. V+ - V-, Vanode - Vcathode, Vp1 - Vp2) */
   voltageV: number;
@@ -49,8 +58,19 @@ export interface ComponentSimResult {
   ledBrightness?: number;
   /** LED conducting state */
   ledLit?: boolean;
+  /** The LED's own ratings exclude any built-in series resistor. */
+  ledJunction?: { voltageV: number; powerW: number; rmsCurrentA: number };
+  segmentMask?: number;
+  burntOut?: boolean;
+  generatorPhase?: number;
   /** DC motor angular speed in RPM (signed by polarity) */
   motorRpm?: number;
+  /** Signed shaft revolutions accumulated on the simulation clock. */
+  motorTurns?: number;
+  /** Measured electrical commands and clipped targets, in model joint order. */
+  servoJoints?: (ServoReading | null)[];
+  /** Actual motion, including free hinges with no valid electrical command. */
+  motion?: Motion;
   /** Switch state */
   switchClosed?: boolean;
   /** Pin voltages keyed by pinId */
@@ -70,11 +90,15 @@ export interface WireSimResult {
 }
 
 export interface SimulationResult {
+  timeMs: number;
   valid: boolean;
   hasGroundReference: boolean;
   converged: boolean;
   /** Pin voltage map keyed by `${instanceId}::${pinId}` */
   pinVoltages: Record<string, number>;
+  /** Separate floating circuits can each have a local 0 V. A differential
+   * probe cannot compare the references of two unrelated islands. */
+  pinIslands: Record<string, string>;
   /** Per-instance electrical results keyed by instanceId */
   components: Record<string, ComponentSimResult>;
   /** Per-wire voltage/energized status keyed by wireId */
@@ -87,6 +111,7 @@ export interface SimulationResult {
 // Electrical model constants (documented simplifications for Stage 2/3 DC solver)
 export const LED_FORWARD_VOLTAGE_V = 2.0;
 export const LED_ON_RESISTANCE_OHM = 1.0;
+const SEGMENT_RESISTANCE_OHM = 330 + LED_ON_RESISTANCE_OHM;
 export const LED_OFF_RESISTANCE_OHM = 1e8;
 export const LED_NOMINAL_CURRENT_A = 0.02;
 export const SWITCH_CLOSED_RESISTANCE_OHM = 0.01;
@@ -94,6 +119,10 @@ export const SWITCH_OPEN_RESISTANCE_OHM = 1e9;
 export const DEFAULT_MOTOR_RESISTANCE_OHM = 15.0;
 export const MOTOR_NOMINAL_VOLTAGE_V = 6.0;
 export const MOTOR_NOMINAL_RPM = 3000;
+export function motorFreeRpm(voltageV: number, currentA: number) {
+  return Math.abs(voltageV) >= 0.4 && Math.abs(currentA) >= 0.01
+    ? Math.round((voltageV / MOTOR_NOMINAL_VOLTAGE_V) * MOTOR_NOMINAL_RPM) : 0;
+}
 export const SHORT_CIRCUIT_CURRENT_A = 5.0;
 export const ARDUINO_IO_OUTPUT_IMPEDANCE_OHM = 25.0;
 export const ARDUINO_IO_PULLUP_OHM = 30_000.0;
@@ -120,12 +149,12 @@ interface ResistorSpec {
   resistanceOhm: number;
 }
 
-interface LedSpec {
+interface DiodeSpec {
   instanceId: string;
-  label: string;
   anodeNet: number;
   cathodeNet: number;
-  conducting: boolean;
+  forwardV: number;
+  resistance: number;
 }
 
 interface MotorSpec {
@@ -159,7 +188,7 @@ interface ArduinoGpioSpec {
  * Solves Ax = b using Gaussian elimination with partial pivoting.
  * Returns null if the system is singular.
  */
-function solveLinearSystem(A: number[][], b: number[]): number[] | null {
+export function solveLinearSystem(A: number[][], b: number[]): number[] | null {
   const n = b.length;
   if (n === 0) return [];
 
@@ -213,7 +242,7 @@ function solveLinearSystem(A: number[][], b: number[]): number[] | null {
 }
 
 /**
- * Pure, UI-independent steady-state DC circuit solver using Modified Nodal Analysis (MNA).
+ * Pure, UI-independent Modified Nodal Analysis (MNA) operating point or transient step.
  * Supports optional live Arduino Uno GPIO/PWM pin states from avr8js.
  * Never executes scripts from component definitions.
  */
@@ -240,7 +269,9 @@ export function solveCircuitDC(
   };
 
   // 1. Build electrical netlist via Union-Find across all pins and wires
-  const { uf, wiredPins, kindMap } = buildNetlist(circuit, library);
+  const { uf, wiredPins, kindMap } = options?.netlist ?? buildNetlist(circuit, library);
+  const transient = options?.transient;
+  const timeMs = (transient?.previous?.timeMs ?? 0) + (transient?.stepMs ?? 0);
 
   // Assign compact integer net IDs
   const rootToNetId = new Map<string, number>();
@@ -257,8 +288,12 @@ export function solveCircuitDC(
 
   // 2. Collect circuit elements and classify unsupported custom components
   const voltageSources: VoltageSourceSpec[] = [];
+  const labSources = new Map<string, LabSource>();
   const resistors: ResistorSpec[] = [];
-  const leds: LedSpec[] = [];
+  const capacitors = new Map<string, { n1: number; n2: number; g: number; previousV: number }>();
+  const diodes: DiodeSpec[] = [];
+  const transistors = new Map<string, Transistor>();
+  const modules = new Map<string, ModuleModel>();
   const motors: MotorSpec[] = [];
   const switches: SwitchSpec[] = [];
   const arduinoGpios: ArduinoGpioSpec[] = [];
@@ -272,6 +307,10 @@ export function solveCircuitDC(
     const def = library[inst.componentId];
     const kind = kindMap.get(inst.id) ?? 'unsupported';
 
+    // An open failure removes the branch from MNA entirely. Its terminals
+    // still belong to their respective nets and can be measured separately.
+    if (options?.openFaults?.has(inst.id)) continue;
+
     if (kind === 'unsupported') {
       pushWarning(
         'not-simulated',
@@ -282,7 +321,29 @@ export function solveCircuitDC(
       continue;
     }
 
-    if (kind === 'battery') {
+    const pin = (id: string) => getNet(inst.id, id);
+    if (kind === 'relay') {
+      modules.set(inst.id, relay(pin));
+    } else if (kind === 'motor-driver') {
+      modules.set(inst.id, motorDriver(pin));
+    } else if (kind === 'potentiometer') {
+      modules.set(inst.id, potentiometer(pin, inst.properties));
+    } else if (kind === 'temperature-sensor') {
+      modules.set(inst.id, thermometer(pin, inst.properties?.temperatureC));
+    } else if (kind === 'light-sensor') {
+      modules.set(inst.id, lightSensor(pin, inst.properties?.illuminanceLux));
+    } else if (kind === 'distance-sensor') {
+      modules.set(inst.id, rangefinder(pin, inst.properties?.distanceCm));
+    } else if (kind === 'signal-generator' || kind === 'bench-supply') {
+      const pos = getNet(inst.id, 'pos'), neg = getNet(inst.id, 'neg');
+      const source = kind === 'bench-supply' ? benchSupply(pos, neg, inst.properties)
+        : generator(pos, neg, inst.properties, transient?.previous?.components[inst.id]?.generatorPhase, transient?.stepMs);
+      labSources.set(inst.id, source);
+      if (source.enabled) {
+        batteryNegNets.push(neg);
+        batteryPosNets.add(pos);
+      }
+    } else if (kind === 'battery') {
       const posNet = getNet(inst.id, 'pos');
       const negNet = getNet(inst.id, 'neg');
       const voltageV =
@@ -310,13 +371,9 @@ export function solveCircuitDC(
         wiredPins.has(pinKey(inst.id, 'gnd3'));
       const has5vWire = wiredPins.has(pinKey(inst.id, '5v')) || wiredPins.has(pinKey(inst.id, 'ioref'));
       const has33vWire = wiredPins.has(pinKey(inst.id, '3v3'));
-      const hasAnyGpioWire = ['sda', 'scl'].some((pin) => wiredPins.has(pinKey(inst.id, pin))) || ARDUINO_UNO_PIN_MAP.some((m) =>
-        wiredPins.has(pinKey(inst.id, m.pinId))
-      );
-
-      if (hasGndWire || has5vWire || has33vWire || hasAnyGpioWire) {
-        explicitGroundNets.add(gndNet);
-      }
+      // A probe is non-invasive: even a board with no jumpers has a local
+      // 0 V reference, or a single-ended reading would float with GMIN.
+      explicitGroundNets.add(gndNet);
 
       // Always stamp 5V & 3.3V rails relative to gnd1
       voltageSources.push({
@@ -376,20 +433,40 @@ export function solveCircuitDC(
           220
       );
       resistors.push({ instanceId: inst.id, n1, n2, resistanceOhm });
-    } else if (kind === 'switch') {
+    } else if (kind === 'transistor') {
+      transistors.set(inst.id, {
+        b: getNet(inst.id, 'base'), c: getNet(inst.id, 'collector'), e: getNet(inst.id, 'emitter'),
+        sign: inst.properties?.polarity === 'pnp' ? -1 : 1, gain: inst.properties?.gain ?? 100,
+      });
+    } else if (kind === 'capacitor') {
+      // Backward Euler: I = C/dt * (V - Vprevious). DC is an open circuit;
+      // on a zero-time edit hold the previous voltage with a stiff companion.
+      const previous = transient?.previous?.components[inst.id];
+      const capacitance = (inst.properties?.capacitanceUf ?? 100) * 1e-6;
+      capacitors.set(inst.id, {
+        n1: getNet(inst.id, 'p1'), n2: getNet(inst.id, 'p2'),
+        g: !transient ? 0 : transient.stepMs ? capacitance * 1000 / transient.stepMs : 1e4,
+        previousV: previous?.kind === 'capacitor' ? previous.voltageV : 0,
+      });
+    } else if (kind === 'switch' || kind === 'button') {
       const n1 = getNet(inst.id, 'p1');
       const n2 = getNet(inst.id, 'p2');
       const closed = inst.properties?.closed ?? false;
       switches.push({ instanceId: inst.id, label: inst.label, n1, n2, closed });
-    } else if (kind === 'led') {
+    } else if (kind === 'display') {
+      for (const segment of SEGMENTS) {
+        diodes.push({ instanceId: inst.id, anodeNet: pin(segment.id), cathodeNet: pin('com'),
+          forwardV: LED_FORWARD_VOLTAGE_V, resistance: SEGMENT_RESISTANCE_OHM });
+      }
+    } else if (kind === 'led' || kind === 'diode') {
       const anodeNet = getNet(inst.id, 'anode');
       const cathodeNet = getNet(inst.id, 'cathode');
-      leds.push({
+      diodes.push({
         instanceId: inst.id,
-        label: inst.label,
         anodeNet,
         cathodeNet,
-        conducting: false,
+        forwardV: kind === 'led' ? LED_FORWARD_VOLTAGE_V : inst.properties?.forwardVoltageV ?? 0.7,
+        resistance: LED_ON_RESISTANCE_OHM + (kind === 'led' ? inst.properties?.seriesResistanceOhm ?? 0 : 0),
       });
     } else if (kind === 'dc-motor') {
       const posNet = getNet(inst.id, 'pos');
@@ -416,10 +493,19 @@ export function solveCircuitDC(
     islandUf.union(String(a), String(b));
   };
   for (const src of voltageSources) addIslandEdge(src.posNet, src.negNet);
+  for (const module of modules.values()) {
+    for (const [first, ...others] of module.islands) for (const net of others) addIslandEdge(first, net);
+  }
+  for (const src of labSources.values()) if (src.enabled) addIslandEdge(src.pos, src.neg);
   for (const gpio of arduinoGpios) addIslandEdge(gpio.pinNet, gpio.gndNet);
   for (const r of resistors) addIslandEdge(r.n1, r.n2);
+  for (const cap of capacitors.values()) addIslandEdge(cap.n1, cap.n2);
+  for (const q of transistors.values()) {
+    addIslandEdge(q.b, q.e);
+    addIslandEdge(q.c, q.e);
+  }
   for (const sw of switches) addIslandEdge(sw.n1, sw.n2);
-  for (const led of leds) addIslandEdge(led.anodeNet, led.cathodeNet);
+  for (const diode of diodes) addIslandEdge(diode.anodeNet, diode.cathodeNet);
   for (const m of motors) addIslandEdge(m.posNet, m.negNet);
 
   const groundNets = new Set<number>(explicitGroundNets);
@@ -446,7 +532,7 @@ export function solveCircuitDC(
   const hasGroundReference = groundNets.size > 0;
   if (!hasGroundReference && circuit.instances.length > 0) {
     const hasSimulatedParts = Array.from(kindMap.values()).some(
-      (k) => k !== 'unsupported' && k !== 'breadboard'
+      (k) => k !== 'unsupported' && k !== 'breadboard' && k !== 'esp32'
     );
     if (hasSimulatedParts) {
       pushWarning(
@@ -461,23 +547,7 @@ export function solveCircuitDC(
   const shortedSourceIds = new Set<string>();
   const activeSources: VoltageSourceSpec[] = [];
 
-  // Track voltage constraints between nets via spanning forest to detect conflicting voltage loops
-  const vsNetParent = new Map<number, number>();
-  const vsNetPotential = new Map<number, number>(); // potential relative to component root
-  const findVsRoot = (net: number): { root: number; offset: number } => {
-    if (!vsNetParent.has(net)) {
-      vsNetParent.set(net, net);
-      vsNetPotential.set(net, 0);
-      return { root: net, offset: 0 };
-    }
-    let curr = net;
-    let totalOffset = 0;
-    while (vsNetParent.get(curr) !== curr) {
-      totalOffset += vsNetPotential.get(curr) ?? 0;
-      curr = vsNetParent.get(curr)!;
-    }
-    return { root: curr, offset: totalOffset };
-  };
+  const supplyVolts = new SourceVoltages<number>();
 
   for (const src of voltageSources) {
     if (src.posNet === src.negNet) {
@@ -491,10 +561,8 @@ export function solveCircuitDC(
       continue;
     }
 
-    const rPos = findVsRoot(src.posNet);
-    const rNeg = findVsRoot(src.negNet);
-    if (rPos.root === rNeg.root) {
-      const existingDiff = rPos.offset - rNeg.offset;
+    const existingDiff = supplyVolts.connect(src.posNet, src.negNet, src.voltageV);
+    if (existingDiff !== null) {
       if (Math.abs(existingDiff - src.voltageV) > 1e-4) {
         shortedSourceIds.add(src.id);
         pushWarning(
@@ -503,17 +571,11 @@ export function solveCircuitDC(
           `Short circuit: conflicting voltage sources connected directly in parallel at ${src.label}!`,
           src.instanceId
         );
-        continue;
-      } else {
-        // Redundant identical voltage source in parallel; skip duplicate row to keep matrix non-singular
-        continue;
       }
-    } else {
-      // Union rPos.root under rNeg.root such that posNet - negNet = voltageV
-      vsNetParent.set(rPos.root, rNeg.root);
-      vsNetPotential.set(rPos.root, src.voltageV + rNeg.offset - rPos.offset);
-      activeSources.push(src);
+      // Also skip identical parallel sources to keep the matrix non-singular.
+      continue;
     }
+    activeSources.push(src);
   }
 
   // Also check if two different groundNets are connected across a voltage source (short between ground and rail)
@@ -534,6 +596,13 @@ export function solveCircuitDC(
   }
 
   // 5. Build unknown net index map (all non-ground nets)
+  // An ideal source or wire enforces the initial capacitor voltage directly.
+  // There is no finite current reading for an instantaneous voltage step.
+  if (transient?.stepMs === 0) {
+    for (const cap of capacitors.values()) {
+      if (supplyVolts.difference(cap.n1, cap.n2) !== null) cap.g = 0;
+    }
+  }
   const netToVarIdx = new Map<number, number>();
   let numNodeVars = 0;
   for (let net = 0; net < nextNetId; net++) {
@@ -549,7 +618,10 @@ export function solveCircuitDC(
   //  - 'low':  V = 0.0 V (OFF portion of PWM cycle)
   const MAX_ITERS = 20;
   const runMnaPass = (pwmPhase: 'avg' | 'high' | 'low') => {
-    const ledConducting = leds.map(() => false);
+    const conducting = diodes.map(() => false);
+    const regions = new Map<string, Region>();
+    const regulationModes = new Map<string, Regulation>();
+    const moduleModes = new Map<string, number>();
     let passConverged = true;
     let passNodeVoltages = new Array<number>(nextNetId).fill(0);
     let passSourceCurrents = new Map<string, number>();
@@ -581,14 +653,41 @@ export function solveCircuitDC(
         if (iTo !== undefined) b[iTo] += currentA;
       };
 
+      // Voltage-controlled current source gm * (Vplus - Vminus).
+      const controlled: Stamps['controlled'] = (from, to, plus, minus, gm) => {
+        const p = netToVarIdx.get(plus), n = netToVarIdx.get(minus);
+        const a = netToVarIdx.get(from), b = netToVarIdx.get(to);
+        if (a !== undefined && p !== undefined) A[a][p] += gm;
+        if (a !== undefined && n !== undefined) A[a][n] -= gm;
+        if (b !== undefined && p !== undefined) A[b][p] -= gm;
+        if (b !== undefined && n !== undefined) A[b][n] += gm;
+      };
+      const stamps = { conductance: stampConductance, current: stampCurrentSource, controlled };
+      for (const [id, module] of modules) module.stamp(stamps, moduleModes.get(id) ?? 0);
+      for (const [id, q] of transistors) stampTransistor(q, regions.get(id) ?? 'Cutoff', stamps);
+
       // Tiny GMIN to ground on every non-ground net prevents singular matrix on floating islands
       for (let i = 0; i < numNodeVars; i++) {
         A[i][i] += GMIN;
       }
 
+      for (const [id, src] of labSources) {
+        const mode = regulationModes.get(id);
+        if (!src.enabled || mode === 'Blocked') continue;
+        if (mode === 'CC') stampCurrentSource(src.neg, src.pos, src.limitA!);
+        else {
+          stampConductance(src.pos, src.neg, 1 / src.ohms);
+          stampCurrentSource(src.neg, src.pos, src.setpoint / src.ohms);
+        }
+      }
+
       // Stamp resistors
       for (const r of resistors) {
         stampConductance(r.n1, r.n2, 1 / r.resistanceOhm);
+      }
+      for (const { n1, n2, g, previousV } of capacitors.values()) {
+        stampConductance(n1, n2, g);
+        stampCurrentSource(n2, n1, g * previousV);
       }
 
       // Stamp switches
@@ -631,15 +730,14 @@ export function solveCircuitDC(
         }
       }
 
-      // Stamp LEDs (piecewise-linear: OFF -> R_off; ON -> Vf in series with R_on)
-      for (let li = 0; li < leds.length; li++) {
-        const led = leds[li];
-        if (ledConducting[li]) {
-          const gOn = 1 / LED_ON_RESISTANCE_OHM;
-          stampConductance(led.anodeNet, led.cathodeNet, gOn);
-          stampCurrentSource(led.cathodeNet, led.anodeNet, LED_FORWARD_VOLTAGE_V * gOn);
+      // Piecewise-linear junctions: OFF -> R_off; ON -> Vf in series with R_on.
+      for (const [i, diode] of diodes.entries()) {
+        if (conducting[i]) {
+          const gOn = 1 / diode.resistance;
+          stampConductance(diode.anodeNet, diode.cathodeNet, gOn);
+          stampCurrentSource(diode.cathodeNet, diode.anodeNet, diode.forwardV * gOn);
         } else {
-          stampConductance(led.anodeNet, led.cathodeNet, 1 / LED_OFF_RESISTANCE_OHM);
+          stampConductance(diode.anodeNet, diode.cathodeNet, 1 / LED_OFF_RESISTANCE_OHM);
         }
       }
 
@@ -678,20 +776,36 @@ export function solveCircuitDC(
       }
 
       let changed = false;
-      for (let li = 0; li < leds.length; li++) {
-        const led = leds[li];
-        const vAk = passNodeVoltages[led.anodeNet] - passNodeVoltages[led.cathodeNet];
-        if (!ledConducting[li]) {
-          if (vAk > LED_FORWARD_VOLTAGE_V + 1e-4) {
-            ledConducting[li] = true;
-            changed = true;
-          }
-        } else {
-          const iLed = (vAk - LED_FORWARD_VOLTAGE_V) / LED_ON_RESISTANCE_OHM;
-          if (iLed < -1e-6) {
-            ledConducting[li] = false;
-            changed = true;
-          }
+      for (const [id, module] of modules) {
+        if (!module.mode) continue;
+        const previous = moduleModes.get(id) ?? 0;
+        const mode = module.mode(passNodeVoltages, previous);
+        if (mode !== previous) {
+          moduleModes.set(id, mode);
+          changed = true;
+        }
+      }
+      for (const [id, src] of labSources) {
+        const previous = regulationModes.get(id) ?? 'CV';
+        const mode = regulation(src, passNodeVoltages[src.pos] - passNodeVoltages[src.neg], previous);
+        if (mode !== previous) {
+          regulationModes.set(id, mode);
+          changed = true;
+        }
+      }
+      for (const [id, q] of transistors) {
+        const previous = regions.get(id) ?? 'Cutoff';
+        const { region } = transistorReading(q, passNodeVoltages, previous);
+        if (region !== previous) {
+          regions.set(id, region);
+          changed = true;
+        }
+      }
+      for (const [i, { anodeNet, cathodeNet, forwardV }] of diodes.entries()) {
+        const excess = passNodeVoltages[anodeNet] - passNodeVoltages[cathodeNet] - forwardV;
+        if (conducting[i] ? excess < -1e-6 : excess > 1e-4) {
+          conducting[i] = !conducting[i];
+          changed = true;
         }
       }
 
@@ -700,7 +814,7 @@ export function solveCircuitDC(
         break;
       }
       if (iter === MAX_ITERS - 1) {
-        passConverged = true;
+        passConverged = false;
       }
     }
 
@@ -708,7 +822,10 @@ export function solveCircuitDC(
       converged: passConverged,
       nodeVoltages: passNodeVoltages,
       sourceCurrents: passSourceCurrents,
-      ledConducting,
+      conducting,
+      regions,
+      regulationModes,
+      moduleModes,
     };
   };
 
@@ -719,73 +836,84 @@ export function solveCircuitDC(
   const highPass = hasPwm ? runMnaPass('high') : null;
   const lowPass = hasPwm ? runMnaPass('low') : null;
 
-  const converged = avgPass.converged;
+  const converged = avgPass.converged && (highPass?.converged ?? true) && (lowPass?.converged ?? true);
+  if (!converged) pushWarning('no-convergence', 'error', 'No stable electrical solution. Check supplies and device wiring.');
   const nodeVoltages = avgPass.nodeVoltages;
   const sourceCurrents = avgPass.sourceCurrents;
-  for (let li = 0; li < leds.length; li++) {
-    leds[li].conducting = avgPass.ledConducting[li];
+  for (const [id, src] of labSources) {
+    if (src.enabled && src.limitA !== undefined && avgPass.regulationModes.get(id) !== 'Blocked') {
+      supplyVolts.connect(src.pos, src.neg, nodeVoltages[src.pos] - nodeVoltages[src.neg]);
+    }
   }
 
-  // Helper to find the single PWM pin driving a given component (e.g. LED) if any
-  const findDrivingPwmDuty = (netA: number, netB: number): number | null => {
-    if (!hasPwm) return null;
-    const pwmByNet = new Map<number, number>();
-    for (const g of pwmGpios) {
-      pwmByNet.set(g.pinNet, g.drive.duty);
-    }
-    // BFS through passive/switch/LED branches without crossing fixed supply rails or ground
-    const blockedNets = new Set<number>(groundNets);
+  // Resolve each single-driver PWM branch once. Shared rails must not couple
+  // independent duty cycles. Ambiguous branches retain the DC approximation.
+  const pwmDutyByNet: (number | undefined)[] = [];
+  if (hasPwm) {
+    const rails = new Set(groundNets);
     for (const src of filteredSources) {
-      blockedNets.add(src.posNet);
-      blockedNets.add(src.negNet);
+      rails.add(src.posNet);
+      rails.add(src.negNet);
     }
-    const adj = new Map<number, number[]>();
-    const addAdj = (u: number, v: number) => {
-      if (!adj.has(u)) adj.set(u, []);
-      if (!adj.has(v)) adj.set(v, []);
-      adj.get(u)!.push(v);
-      adj.get(v)!.push(u);
+    const branches = new UnionFind();
+    const link = (a: number, b: number) => {
+      if (!rails.has(a) && !rails.has(b)) branches.union(String(a), String(b));
     };
-    for (const r of resistors) addAdj(r.n1, r.n2);
-    for (const sw of switches) {
-      if (sw.closed) addAdj(sw.n1, sw.n2);
+    for (const r of resistors) link(r.n1, r.n2);
+    for (const sw of switches) if (sw.closed) link(sw.n1, sw.n2);
+    for (const d of diodes) link(d.anodeNet, d.cathodeNet);
+    const dutyByBranch = new Map<string, number | null>();
+    for (const gpio of pwmGpios) {
+      if (rails.has(gpio.pinNet)) continue;
+      const branch = branches.find(String(gpio.pinNet));
+      dutyByBranch.set(branch, dutyByBranch.has(branch) ? null : gpio.drive.duty);
     }
-    for (const l of leds) addAdj(l.anodeNet, l.cathodeNet);
+    for (let net = 0; net < nextNetId; net++) {
+      const duty = dutyByBranch.get(branches.find(String(net)));
+      if (duty != null) pwmDutyByNet[net] = duty;
+    }
+  }
 
-    const visited = new Set<number>();
-    const queue: number[] = [];
-    for (const start of [netA, netB]) {
-      if (!blockedNets.has(start) && !visited.has(start)) {
-        visited.add(start);
-        queue.push(start);
-      }
+  // Average current and heating after solving each PWM phase. An LED or
+  // display segment can conduct even when its average voltage is below Vf.
+  const readDiode = (index: number) => {
+    const { anodeNet, cathodeNet, forwardV, resistance } = diodes[index];
+    const pwmDuty = pwmDutyByNet[anodeNet] ?? pwmDutyByNet[cathodeNet];
+    const current = (pass: typeof avgPass) => {
+      if (!pass.conducting[index]) return 0;
+      const drop = pass.nodeVoltages[anodeNet] - pass.nodeVoltages[cathodeNet];
+      return Math.max(0, (drop - forwardV) / resistance);
+    };
+    let currentA: number, peakCurrentA: number, meanSquareA2: number;
+    if (pwmDuty !== undefined && highPass && lowPass) {
+      const high = current(highPass), low = current(lowPass);
+      currentA = pwmDuty * high + (1 - pwmDuty) * low;
+      peakCurrentA = Math.max(high, low);
+      meanSquareA2 = pwmDuty * high ** 2 + (1 - pwmDuty) * low ** 2;
+    } else {
+      currentA = current(avgPass);
+      peakCurrentA = currentA;
+      meanSquareA2 = currentA ** 2;
     }
-    const foundDuties: number[] = [];
-    while (queue.length > 0) {
-      const cur = queue.shift()!;
-      const d = pwmByNet.get(cur);
-      if (d !== undefined) {
-        foundDuties.push(d);
-      }
-      for (const nxt of adj.get(cur) ?? []) {
-        if (!blockedNets.has(nxt) && !visited.has(nxt)) {
-          visited.add(nxt);
-          queue.push(nxt);
-        }
-      }
-    }
-    return foundDuties.length === 1 ? foundDuties[0] : null;
+    const powerW = forwardV * currentA + resistance * meanSquareA2;
+    return { currentA, peakCurrentA, meanSquareA2, powerW, pwmDuty };
   };
 
   // 6. Build pin voltage map
   const pinVoltages: Record<string, number> = {};
+  const pinIslands: Record<string, string> = {};
   for (const inst of circuit.instances) {
     const def = library[inst.componentId];
     if (!def) continue;
     for (const pin of def.pins) {
       const net = getNet(inst.id, pin.id);
-      const rawV = nodeVoltages[net] ?? 0;
-      pinVoltages[pinKey(inst.id, pin.id)] = Math.abs(rawV) < 1e-7 ? 0 : rawV;
+      const duty = pwmDutyByNet[net];
+      const rawV = duty !== undefined && highPass && lowPass
+        ? duty * highPass.nodeVoltages[net] + (1 - duty) * lowPass.nodeVoltages[net]
+        : nodeVoltages[net] ?? 0;
+      const key = pinKey(inst.id, pin.id);
+      pinVoltages[key] = Math.abs(rawV) < 1e-7 ? 0 : rawV;
+      pinIslands[key] = islandUf.find(String(net));
     }
   }
 
@@ -804,7 +932,20 @@ export function solveCircuitDC(
       }
     }
 
-    if (kind === 'unsupported' || kind === 'breadboard') {
+    if (options?.openFaults?.has(inst.id)) {
+      const [a, b] = def.pins;
+      components[inst.id] = {
+        instanceId: inst.id, label: inst.label, kind, simulated: true, pinVoltages: localPins,
+        voltageV: localPins[a.id] - localPins[b.id], currentA: 0, powerW: 0,
+        burntOut: true, ledLit: false, ledBrightness: 0, limitExceeded: true, statusText: 'Burnt out · Open',
+      };
+      const fix = kind === 'led'
+        ? 'Check polarity and limit current with a series resistor or the Built-in resistor setting.'
+        : `Reduce dissipation below the ${def.electricalLimits.powerRatingMw} mW rating.`;
+      pushWarning('burnt-out', 'error', `${inst.label} burnt out and is open-circuit. ${fix} Click Reset to replace it.`, inst.id);
+      continue;
+    }
+    if (kind === 'unsupported' || kind === 'breadboard' || kind === 'esp32') {
       components[inst.id] = {
         instanceId: inst.id,
         label: inst.label,
@@ -815,12 +956,94 @@ export function solveCircuitDC(
         powerW: 0,
         pinVoltages: localPins,
         limitExceeded: false,
-        statusText: kind === 'breadboard' ? 'Tie strips' : 'Not simulated',
+        statusText: kind === 'breadboard' ? 'Tie strips' : kind === 'esp32' ? 'Wiring only' : 'Not simulated',
       };
       continue;
     }
 
-    if (kind === 'battery') {
+    if (kind === 'display') {
+      const pinCurrents: Record<string, number> = {};
+      const firstSegment = diodes.findIndex((d) => d.instanceId === inst.id);
+      let voltageV = 0, currentA = 0, powerW = 0, segmentMask = 0;
+      for (const [i, { id }] of SEGMENTS.entries()) {
+        const drop = localPins[id] - localPins.com;
+        const segment = readDiode(firstSegment + i);
+        pinCurrents[id] = -segment.currentA;
+        voltageV = Math.max(voltageV, Math.abs(drop));
+        currentA += segment.currentA;
+        powerW += segment.powerW;
+        if (segment.currentA >= 0.0003) segmentMask |= 1 << i;
+      }
+      pinCurrents.com = currentA;
+      const limitExceeded = voltageV > (def.electricalLimits.maxVoltageV ?? 5.5) + 1e-4;
+      if (limitExceeded) pushWarning('limit-exceeded', 'warning', `${inst.label}: use 0–5 V segment inputs.`, inst.id);
+      components[inst.id] = {
+        instanceId: inst.id, label: inst.label, kind, simulated: true, pinVoltages: localPins,
+        voltageV, currentA, powerW, segmentMask, pinCurrents, limitExceeded,
+        statusText: `${displayText(segmentMask)} · ${(currentA * 1000).toFixed(1)} mA`,
+      };
+      continue;
+    }
+    const module = modules.get(inst.id);
+    if (module) {
+      const { issue, ...reading } = module.read(nodeVoltages, avgPass.moduleModes.get(inst.id) ?? 0);
+      if (issue) pushWarning('limit-exceeded', 'warning', `${inst.label}: ${issue}`, inst.id);
+      components[inst.id] = {
+        instanceId: inst.id, label: inst.label, kind, simulated: true, pinVoltages: localPins,
+        ...reading, limitExceeded: !!issue,
+      };
+      continue;
+    }
+    const rig = servoRigFor(def);
+    if (rig) {
+      // Ideal, high-impedance receivers. Only a wired supply and a single
+      // output sharing the receiver's ground can drive a hinge.
+      const gnd = getNet(inst.id, rig.groundPin);
+      const supply = getNet(inst.id, rig.powerPin);
+      const connected = supplyVolts.difference(supply, gnd) !== null;
+      const voltageV = connected ? localPins[rig.powerPin] - localPins[rig.groundPin] : 0;
+      const issue = connected ? servoSupplyIssue(voltageV, def.electricalLimits.maxVoltageV) : null;
+      if (issue) pushWarning('limit-exceeded', 'warning', `${inst.label}: ${issue}`, inst.id);
+      const powered = converged && connected && !issue;
+      const servoJoints = rig.joints.map((joint) => {
+        if (!powered) return null;
+        const net = getNet(inst.id, joint.servoPin);
+        if (groundNets.has(net) || filteredSources.some((s) => s.posNet === net || s.negNet === net)) return null;
+        for (const src of labSources.values()) if (src.enabled && (src.pos === net || src.neg === net)) return null;
+        const outputs = arduinoGpios.filter((g) => g.pinNet === net &&
+          (g.drive.mode === 'pwm' || g.drive.mode === 'output'));
+        const driver = outputs[0];
+        if (outputs.length !== 1 || driver.gndNet !== gnd || driver.drive.servoPulseUs === undefined) return null;
+        return readServo(driver.pinId.toUpperCase(), driver.drive.servoPulseUs, joint);
+      });
+      components[inst.id] = {
+        instanceId: inst.id, label: inst.label, kind, simulated: true, pinVoltages: localPins,
+        voltageV, currentA: 0, powerW: 0, limitExceeded: !!issue, servoJoints,
+        statusText: !powered ? 'Check supply' : !servoJoints.some(Boolean) ? 'Waiting for pulses'
+          : servoJoints.map((reading) => reading ? `${reading.angleDeg}°` : '—').join(' / '),
+      };
+      continue;
+    }
+
+    if (kind === 'signal-generator' || kind === 'bench-supply') {
+      const src = labSources.get(inst.id)!;
+      hasActivePowerSource ||= src.enabled;
+      const mode = avgPass.regulationModes.get(inst.id) ?? 'CV';
+      const voltageV = nodeVoltages[src.pos] - nodeVoltages[src.neg];
+      const currentA = !src.enabled || mode === 'Blocked' ? 0 : mode === 'CC' ? src.limitA! : (src.setpoint - voltageV) / src.ohms;
+      const limitExceeded = Math.abs(currentA) * 1000 > (def.electricalLimits.maxCurrentMa ?? Infinity) + 0.001;
+      if (limitExceeded) pushWarning('limit-exceeded', 'warning', `${inst.label} exceeds the generator output rating.`, inst.id);
+      if (src.enabled && src.pos === src.neg) {
+        pushWarning('short-circuit', 'error', `${inst.label} output shorted. Separate the terminals.`, inst.id);
+      }
+      components[inst.id] = {
+        instanceId: inst.id, label: inst.label, kind, simulated: true, pinVoltages: localPins,
+        voltageV, currentA, powerW: voltageV * currentA, generatorPhase: src.phase, limitExceeded,
+        statusText: !src.enabled ? 'Output off' : kind === 'bench-supply'
+          ? `${mode} · ${voltageV.toFixed(2)} V · ${(currentA * 1000).toFixed(1)} mA`
+          : `${inst.properties?.frequencyHz ?? 10} Hz · ${voltageV.toFixed(2)} V`,
+      };
+    } else if (kind === 'battery') {
       hasActivePowerSource = true;
       const srcId = `${inst.id}:vbat`;
       const isShorted = shortedSourceIds.has(srcId);
@@ -977,11 +1200,40 @@ export function solveCircuitDC(
               ? `MCU · ${(totalCurrentA * 1000).toFixed(1)} mA`
               : `5V / 3.3V · ${(totalCurrentA * 1000).toFixed(1)} mA`,
       };
+    } else if (kind === 'transistor') {
+      const q = transistors.get(inst.id)!;
+      const { region, ...reading } = transistorReading(q, nodeVoltages, avgPass.regions.get(inst.id) ?? 'Cutoff');
+      const limits = def.electricalLimits;
+      const limitExceeded = Math.abs(reading.voltageV) > (limits.maxVoltageV ?? Infinity)
+        || Math.abs(reading.currentA) * 1000 > (limits.maxCurrentMa ?? Infinity)
+        || reading.powerW * 1000 > (limits.powerRatingMw ?? Infinity);
+      if (limitExceeded) pushWarning('limit-exceeded', 'warning', `${inst.label} exceeds its transistor rating.`, inst.id);
+      components[inst.id] = {
+        instanceId: inst.id, label: inst.label, kind, simulated: true, pinVoltages: localPins,
+        ...reading, limitExceeded, statusText: `${region} · ${(reading.currentA * 1000).toFixed(2)} mA`,
+      };
+    } else if (kind === 'capacitor') {
+      const { n1, n2, previousV, g } = capacitors.get(inst.id)!;
+      const voltageV = nodeVoltages[n1] - nodeVoltages[n2];
+      const currentA = (voltageV - previousV) * g;
+      const limitExceeded = Math.abs(voltageV) > (def.electricalLimits.maxVoltageV ?? Infinity) + 1e-6;
+      if (limitExceeded) pushWarning('limit-exceeded', 'warning', `${inst.label} exceeds its capacitor voltage rating.`, inst.id);
+      components[inst.id] = {
+        instanceId: inst.id, label: inst.label, kind, simulated: true, pinVoltages: localPins,
+        voltageV, currentA, powerW: voltageV * currentA, limitExceeded,
+        statusText: `${voltageV.toFixed(3)} V · ${inst.properties?.capacitanceUf ?? 100} µF`,
+      };
     } else if (kind === 'resistor') {
       const rSpec = resistors.find((r) => r.instanceId === inst.id)!;
       const vDrop = (localPins['p1'] ?? 0) - (localPins['p2'] ?? 0);
       const currentA = vDrop / rSpec.resistanceOhm;
-      const powerW = Math.abs(vDrop * currentA);
+      const { n1, n2 } = rSpec;
+      const duty = pwmDutyByNet[n1] ?? pwmDutyByNet[n2];
+      // Heating is proportional to the mean square, not the squared average.
+      const powerW = duty !== undefined && highPass && lowPass
+        ? (duty * (highPass.nodeVoltages[n1] - highPass.nodeVoltages[n2]) ** 2
+          + (1 - duty) * (lowPass.nodeVoltages[n1] - lowPass.nodeVoltages[n2]) ** 2) / rSpec.resistanceOhm
+        : vDrop * currentA;
       let limitExceeded = false;
 
       if (
@@ -1009,7 +1261,7 @@ export function solveCircuitDC(
         limitExceeded,
         statusText: `${rSpec.resistanceOhm}Ω · ${(Math.abs(currentA) * 1000).toFixed(2)} mA`,
       };
-    } else if (kind === 'switch') {
+    } else if (kind === 'switch' || kind === 'button') {
       const swSpec = switches.find((s) => s.instanceId === inst.id)!;
       const vDrop = (localPins['p1'] ?? 0) - (localPins['p2'] ?? 0);
       const r = swSpec.closed
@@ -1035,7 +1287,7 @@ export function solveCircuitDC(
       components[inst.id] = {
         instanceId: inst.id,
         label: inst.label,
-        kind: 'switch',
+        kind,
         simulated: true,
         voltageV: Math.abs(vDrop) < 1e-7 ? 0 : vDrop,
         currentA: Math.abs(currentA) < 1e-7 ? 0 : currentA,
@@ -1043,44 +1295,31 @@ export function solveCircuitDC(
         switchClosed: swSpec.closed,
         pinVoltages: localPins,
         limitExceeded,
-        statusText: swSpec.closed
+        statusText: kind === 'button' ? (swSpec.closed ? 'Pressed' : 'Released') : swSpec.closed
           ? `CLOSED · ${(Math.abs(currentA) * 1000).toFixed(1)} mA`
           : 'OPEN',
       };
-    } else if (kind === 'led') {
-      const ledIdx = leds.findIndex((l) => l.instanceId === inst.id);
-      const ledSpec = leds[ledIdx]!;
-      const vAkAvg = (localPins['anode'] ?? 0) - (localPins['cathode'] ?? 0);
-      const pwmDuty = findDrivingPwmDuty(ledSpec.anodeNet, ledSpec.cathodeNet);
-
-      let currentA = 0;
-      let peakCurrentA = 0;
-      let vAk = vAkAvg;
-
-      if (pwmDuty !== null && highPass && lowPass) {
-        const vHigh =
-          highPass.nodeVoltages[ledSpec.anodeNet] -
-          highPass.nodeVoltages[ledSpec.cathodeNet];
-        const iHigh = highPass.ledConducting[ledIdx]
-          ? Math.max(0, (vHigh - LED_FORWARD_VOLTAGE_V) / LED_ON_RESISTANCE_OHM)
-          : 0;
-        const vLow =
-          lowPass.nodeVoltages[ledSpec.anodeNet] -
-          lowPass.nodeVoltages[ledSpec.cathodeNet];
-        const iLow = lowPass.ledConducting[ledIdx]
-          ? Math.max(0, (vLow - LED_FORWARD_VOLTAGE_V) / LED_ON_RESISTANCE_OHM)
-          : 0;
-        currentA = pwmDuty * iHigh + (1 - pwmDuty) * iLow;
-        peakCurrentA = Math.max(iHigh, iLow);
-        vAk = pwmDuty * vHigh + (1 - pwmDuty) * vLow;
-      } else {
-        currentA = ledSpec.conducting
-          ? Math.max(0, (vAkAvg - LED_FORWARD_VOLTAGE_V) / LED_ON_RESISTANCE_OHM)
-          : 0;
-        peakCurrentA = currentA;
+    } else if (kind === 'led' || kind === 'diode') {
+      const diodeIdx = diodes.findIndex((d) => d.instanceId === inst.id);
+      const { forwardV, resistance } = diodes[diodeIdx];
+      const vAk = (localPins['anode'] ?? 0) - (localPins['cathode'] ?? 0);
+      const { currentA, peakCurrentA, meanSquareA2, powerW, pwmDuty } = readDiode(diodeIdx);
+      if (kind === 'diode') {
+        const limitExceeded = peakCurrentA * 1000 > (def.electricalLimits.maxCurrentMa ?? Infinity)
+          || -vAk > (def.electricalLimits.maxVoltageV ?? Infinity);
+        if (limitExceeded) pushWarning('limit-exceeded', 'warning', `${inst.label} exceeds its diode rating.`, inst.id);
+        components[inst.id] = {
+          instanceId: inst.id, label: inst.label, kind, simulated: true, voltageV: vAk, currentA, powerW,
+          pinVoltages: localPins, limitExceeded,
+          statusText: currentA > 1e-7 ? `Forward · ${(1000 * currentA).toFixed(2)} mA` : vAk < 0 ? 'Reverse' : 'Off',
+        };
+        continue;
       }
-
-      const powerW = Math.abs(vAk * currentA);
+      const ledJunction = {
+        voltageV: vAk - (resistance - LED_ON_RESISTANCE_OHM) * currentA,
+        powerW: forwardV * currentA + LED_ON_RESISTANCE_OHM * meanSquareA2,
+        rmsCurrentA: Math.sqrt(meanSquareA2),
+      };
       const ledLit = currentA >= 0.0003; // 0.3 mA visible glow threshold (supports low-duty PWM)
       const ledBrightness = ledLit
         ? Math.min(1, Math.max(0.05, currentA / LED_NOMINAL_CURRENT_A))
@@ -1100,13 +1339,13 @@ export function solveCircuitDC(
         );
       } else if (
         def?.electricalLimits.powerRatingMw !== undefined &&
-        powerW * 1000 > def.electricalLimits.powerRatingMw + 0.5
+        ledJunction.powerW * 1000 > def.electricalLimits.powerRatingMw + 0.5
       ) {
         limitExceeded = true;
         pushWarning(
           'limit-exceeded',
           'warning',
-          `${inst.label} power (${(powerW * 1000).toFixed(1)} mW) exceeds max ${def.electricalLimits.powerRatingMw} mW.`,
+          `${inst.label} LED power (${(ledJunction.powerW * 1000).toFixed(1)} mW) exceeds max ${def.electricalLimits.powerRatingMw} mW.`,
           inst.id
         );
       }
@@ -1129,12 +1368,13 @@ export function solveCircuitDC(
         voltageV: Math.abs(vAk) < 1e-7 ? 0 : vAk,
         currentA: currentA < 1e-7 ? 0 : currentA,
         powerW,
+        ledJunction,
         ledLit,
         ledBrightness,
         pinVoltages: localPins,
         limitExceeded,
         statusText: ledLit
-          ? pwmDuty !== null
+          ? pwmDuty !== undefined
             ? `PWM ${Math.round(pwmDuty * 100)}% · ${(currentA * 1000).toFixed(1)} mA`
             : `ON (${pct}%) · ${(currentA * 1000).toFixed(1)} mA`
           : 'OFF',
@@ -1145,10 +1385,9 @@ export function solveCircuitDC(
       const currentA = vDiff / mSpec.resistanceOhm;
       const powerW = Math.abs(vDiff * currentA);
       const absV = Math.abs(vDiff);
-      const spinning = absV >= 0.4 && Math.abs(currentA) >= 0.01;
-      const motorRpm = spinning
-        ? Math.round((vDiff / MOTOR_NOMINAL_VOLTAGE_V) * MOTOR_NOMINAL_RPM)
-        : 0;
+      const motorRpm = motorFreeRpm(vDiff, currentA);
+      const motorTurns = (transient?.previous?.components[inst.id]?.motorTurns ?? 0)
+        + motorRpm * (transient?.stepMs ?? 0) / 60_000;
       let limitExceeded = false;
 
       if (
@@ -1185,9 +1424,10 @@ export function solveCircuitDC(
         currentA: Math.abs(currentA) < 1e-7 ? 0 : currentA,
         powerW,
         motorRpm,
+        motorTurns,
         pinVoltages: localPins,
         limitExceeded,
-        statusText: spinning
+        statusText: motorRpm
           ? `${motorRpm} RPM · ${absV.toFixed(2)}V · ${(Math.abs(currentA) * 1000).toFixed(0)} mA`
           : 'STOPPED',
       };
@@ -1198,7 +1438,7 @@ export function solveCircuitDC(
   if (hasActivePowerSource && !anyLowOhmShort) {
     // Check for open switches with voltage across them
     for (const sw of switches) {
-      if (!sw.closed) {
+      if (!sw.closed && kindMap.get(sw.instanceId) !== 'button') {
         const res = components[sw.instanceId];
         const hasBothWired =
           wiredPins.has(pinKey(sw.instanceId, 'p1')) &&
@@ -1218,7 +1458,7 @@ export function solveCircuitDC(
     for (const inst of circuit.instances) {
       const res = components[inst.id];
       if (!res || !res.simulated) continue;
-      if (res.kind !== 'resistor' && res.kind !== 'led' && res.kind !== 'dc-motor') {
+      if (!['resistor', 'capacitor', 'diode', 'led', 'dc-motor'].includes(res.kind)) {
         continue;
       }
       const def = library[inst.componentId];
@@ -1261,10 +1501,12 @@ export function solveCircuitDC(
 
   const hasError = warnings.some((w) => w.severity === 'error');
   return {
+    timeMs,
     valid: converged && !hasError,
     hasGroundReference,
     converged,
     pinVoltages,
+    pinIslands,
     components,
     wires,
     arduinoDigitalInputs,

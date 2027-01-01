@@ -1,4 +1,7 @@
 import type { AvrDebugInfo, AvrPause, DebugStep, SourceLine } from './avrDebugger';
+import type { CircuitData, ComponentDefinition } from '../types/circuit';
+import type { SimulationResult } from './dcSolver';
+import type { TracePoint, TraceRequest } from './trace';
 
 export type AvrPortName = 'B' | 'C' | 'D';
 
@@ -48,6 +51,8 @@ export interface ArduinoPinDrive {
   duty: number;
   /** Instantaneous high state at snapshot end */
   high: boolean;
+  /** Last complete high pulse of a repeating ~50 Hz servo signal, in microseconds. */
+  servoPulseUs?: number;
 }
 
 /**
@@ -64,32 +69,35 @@ export interface ArduinoPinSnapshot {
  * Messages sent from Main Thread -> AVR Simulation Worker.
  */
 export type AvrWorkerCommand =
+  | { type: 'circuit'; circuit: CircuitData; library: Record<string, ComponentDefinition>; version: number;
+      models?: Map<string, Uint8Array> }
+  | { type: 'speed'; speed: number }
+  | { type: 'trace'; request?: TraceRequest; version: number }
   | {
       type: 'load';
       instanceId: string;
       hex: string;
       debug?: AvrDebugInfo;
-      /** Initial external digital input states (pinId -> high) */
-      inputs?: Record<string, boolean>;
     }
   | { type: 'unload'; instanceId: string }
   | { type: 'run'; step?: DebugStep }
   | { type: 'breakpoints'; points: SourceLine[] }
   | { type: 'pause' }
-  | { type: 'reset'; instanceId?: string }
-  | { type: 'setInputs'; instanceId: string; inputs: Record<string, boolean> }
   | { type: 'serialTx'; instanceId: string; text: string }
   | { type: 'dispose' };
 
 /**
  * Messages sent from AVR Simulation Worker -> Main Thread.
  */
+export interface SimulationFrame {
+  snapshots: Record<string, ArduinoPinSnapshot>;
+  result: SimulationResult;
+  samples?: TracePoint[];
+}
+
 export type AvrWorkerEvent =
   | { type: 'debug-pause'; snapshot: AvrPause }
-  | {
-      type: 'state';
-      snapshots: Record<string, ArduinoPinSnapshot>;
-    }
+  | { type: 'state'; version: number; frame: SimulationFrame }
   | {
       type: 'serial';
       instanceId: string;

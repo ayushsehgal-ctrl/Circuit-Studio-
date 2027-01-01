@@ -5,7 +5,8 @@ import { importComponentFromCsc } from '../formats/csc';
 import type { ImportedCscComponent } from '../formats/csc';
 import { useCircuitStore } from '../store/useCircuitStore';
 import { readFileAsUint8Array } from '../utils/download';
-import { BuiltinMesh3D, CustomMesh3D } from './BuiltinModels3D';
+import { mergeLibrary } from '../utils/fragments';
+import { BuiltinMesh3D, CustomMesh3D, PackageBody } from './BuiltinModels3D';
 
 export function ImportCscModal({ onClose }: { onClose: () => void }) {
   const registerComponent = useCircuitStore((s) => s.registerComponent);
@@ -52,9 +53,13 @@ export function ImportCscModal({ onClose }: { onClose: () => void }) {
 
   function handleAdd(placeImmediately: boolean) {
     if (!preview) return;
-    registerComponent(preview.component, preview.asset);
+    const merged = mergeLibrary(useCircuitStore.getState(), {
+      components: [preview.component], assets: preview.asset ? [preview.asset] : [],
+    });
+    const part = merged.library[merged.componentIds.get(preview.component.id)!];
+    registerComponent(part, part.model3D.assetId ? merged.assets[part.model3D.assetId] : undefined);
     if (placeImmediately) {
-      addInstance(preview.component.id);
+      addInstance(part.id);
     }
     setStatus({
       type: 'success',
@@ -66,6 +71,8 @@ export function ImportCscModal({ onClose }: { onClose: () => void }) {
   const svgUri = preview?.component.symbol2D.svgContent
     ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(preview.component.symbol2D.svgContent)}`
     : null;
+  const rig = preview?.component.model3D.servoRig ? preview.component.dimensions : null;
+  const distance = rig ? Math.max(rig.width * 0.6, (rig.height + rig.depth * 0.5) * 1.7) : 0;
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -123,14 +130,18 @@ export function ImportCscModal({ onClose }: { onClose: () => void }) {
                 <div className="preview-box">
                   <div className="preview-label">3D Model</div>
                   <div className="preview-3d-canvas">
-                    <Canvas camera={{ position: [40, 35, 45], fov: 40 }}>
+                    <Canvas camera={{ position: rig
+                      ? [distance * 0.15, rig.height / 2 + distance * 0.3, distance]
+                      : [40, 35, 45], fov: 40 }}>
                       <color attach="background" args={['#0b1120']} />
                       <ambientLight intensity={0.8} />
                       <directionalLight position={[40, 60, 40]} intensity={1.1} />
-                      <OrbitControls enablePan={false} />
+                      <OrbitControls enablePan={false} target={[0, (rig?.height ?? 0) / 2, 0]} />
                       {preview.component.model3D.kind === 'builtin' &&
                       preview.component.model3D.builtinType ? (
                         <BuiltinMesh3D type={preview.component.model3D.builtinType} />
+                      ) : preview.component.model3D.kind === 'builtin' ? (
+                        <PackageBody dimensions={preview.component.dimensions} />
                       ) : (
                         <CustomMesh3D
                           model3D={preview.component.model3D}

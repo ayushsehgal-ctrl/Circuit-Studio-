@@ -1,10 +1,22 @@
-import { exportProjectToCsp, importProjectFromCsp } from '../formats/csp';
+import { exportComponentToCsc } from '../formats/csc';
+import { projectInput, runProjectJob } from '../formats/projectJobs';
 import { useCircuitStore, type CircuitStudioState } from '../store/useCircuitStore';
+import type { AssetBinary, ComponentDefinition } from '../types/circuit';
 import type { DesktopBinaryFile } from '../types/electron';
 import { downloadUint8Array } from './download';
+import { storeVersion } from './projectVersions';
 
 export function getDesktopApi() {
   return typeof window !== 'undefined' ? window.electronAPI : undefined;
+}
+
+export async function saveComponentCsc(def: ComponentDefinition, asset?: AssetBinary) {
+  const data = await exportComponentToCsc(def, asset);
+  const suggestedName = `${def.name.replace(/[^a-zA-Z0-9_-]/g, '_')}.csc`;
+  const api = getDesktopApi();
+  if (api) return (await api.saveCscDialog({ suggestedName, data }))?.name;
+  downloadUint8Array(data, suggestedName);
+  return suggestedName;
 }
 
 /**
@@ -16,8 +28,17 @@ export async function loadCspBytesIntoStore(
 ): Promise<boolean> {
   const state = useCircuitStore.getState();
   try {
-    const imported = await importProjectFromCsp(bytes);
+    const imported = await runProjectJob('open', bytes);
+    // Old archives have no document ID. Identical files should reopen the same
+    // local checkpoints, even before the first save writes an ID to the manifest.
+    let projectId = imported.manifest.projectId;
+    if (!projectId && globalThis.crypto?.subtle) {
+      const digest = await crypto.subtle.digest('SHA-256', bytes.slice());
+      projectId = `legacy-${Array.from(new Uint8Array(digest), (n) => n.toString(16).padStart(2, '0')).join('')}`;
+    }
+    if (useCircuitStore.getState().projectSession !== state.projectSession) return false;
     state.loadProject({
+      projectId,
       projectName: imported.manifest.name,
       createdAt: imported.manifest.createdAt,
       circuit: imported.circuit,
@@ -27,6 +48,7 @@ export async function loadCspBytesIntoStore(
     });
     return true;
   } catch (err) {
+    if (useCircuitStore.getState().projectSession !== state.projectSession) return false;
     state.setStatus({
       type: 'error',
       text: err instanceof Error ? err.message : String(err),
@@ -78,7 +100,7 @@ async function saveSnapshot(state: CircuitStudioState, saveAs: boolean): Promise
   const safeName = (state.projectName.trim() || 'circuit').replace(/[^a-zA-Z0-9_-]/g, '_');
 
   try {
-    const bytes = await exportProjectToCsp(state);
+    const bytes = await runProjectJob('save', projectInput(state));
     const api = getDesktopApi();
     let filePath: string | null = null;
     let name = `${safeName}.csp`;
@@ -99,13 +121,14 @@ async function saveSnapshot(state: CircuitStudioState, saveAs: boolean): Promise
     }
 
     if (!sameProject()) return false;
+    // An IndexedDB quota failure must not turn a successful file save into a failure.
+    const archived = await storeVersion(state, bytes, 'save', name).then(() => true, () => false);
+    if (!sameProject()) return false;
     state.markProjectSaved(filePath, state.editRevision);
-    if (useCircuitStore.getState().editRevision !== state.editRevision) {
-      state.setStatus({ type: 'info', text: `Saved "${name}". Newer edits are still unsaved.` });
-      return false;
-    }
-    state.setStatus({ type: 'success', text: `Saved "${name}".` });
-    return true;
+    const clean = useCircuitStore.getState().editRevision === state.editRevision;
+    state.setStatus({ type: !archived ? 'warning' : clean ? 'success' : 'info', text: `Saved "${name}".`
+      + (clean ? '' : ' Newer edits are still unsaved.') + (archived ? '' : ' Local version history is unavailable.') });
+    return clean;
   } catch (err) {
     if (!sameProject()) return false;
     state.setStatus({

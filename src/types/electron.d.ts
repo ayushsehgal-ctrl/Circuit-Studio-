@@ -18,7 +18,8 @@ export interface DesktopSaveResult {
   name: string;
 }
 
-export type DesktopMenuAction = 'new' | 'open' | 'save' | 'save-as' | 'save-and-close';
+export type DesktopMenuAction = 'new' | 'open' | 'save' | 'save-as' | 'save-and-close' | 'palette' | 'shortcuts' | 'pcb'
+  | 'component-editor' | 'bom' | 'export-drawing' | 'versions' | 'tutorials';
 
 export interface ArduinoCliStatus {
   available: boolean;
@@ -174,6 +175,16 @@ export interface SketchbookContents {
 
 export interface ElectronDesktopAPI {
   isDesktop: boolean;
+  isMac: boolean;
+  pcb: {
+    available: () => Promise<boolean>;
+    route: (args: { dsn: string; edge: number; width: number; clearance: number }) => Promise<string | null>;
+    cancel: () => Promise<void>;
+    open: (type: 'kicad_pcb' | 'ses') => Promise<DesktopTextFile | null>;
+    save: (args: { suggestedName: string; data: Uint8Array }) => Promise<DesktopSaveResult | null>;
+  };
+  openDatasheet: (url: string) => Promise<void>;
+  exportFile: (args: { suggestedName: string; data: Uint8Array }) => Promise<DesktopSaveResult | null>;
   openCspDialog: () => Promise<DesktopBinaryFile | null>;
   saveCspDialog: (args: {
     filePath?: string | null;
@@ -201,9 +212,9 @@ export interface ElectronDesktopAPI {
     choose: (reset?: boolean) => Promise<SketchbookContents | null>;
     show: () => Promise<void>;
   };
-  consumePendingCsp: () => Promise<DesktopBinaryFile | null>;
+  rendererReady: () => void;
   setDirtyState: (dirty: boolean, projectName: string) => void;
-  confirmClose: () => void;
+  confirmClose: (saved: boolean) => void;
   onOpenCspExternal: (callback: (payload: DesktopBinaryFile) => void) => () => void;
   onMenuAction: (callback: (action: DesktopMenuAction) => void) => () => void;
   arduino: ArduinoDesktopAPI;

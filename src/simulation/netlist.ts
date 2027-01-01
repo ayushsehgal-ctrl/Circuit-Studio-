@@ -5,7 +5,8 @@ export function pinKey(instanceId: string, pinId: string): string {
   return `${instanceId}::${pinId}`;
 }
 
-export function classifyComponent(def?: ComponentDefinition): BuiltinComponentType | 'unsupported' {
+export function classifyComponent(def?: ComponentDefinition): BuiltinComponentType | 'servo-rig' | 'unsupported' {
+  if (def?.model3D.servoRig) return 'servo-rig';
   const kind = def?.model3D.builtinType ?? def?.symbol2D.builtinType;
   if (kind) return kind;
   switch (def?.id) {
@@ -42,6 +43,38 @@ export class UnionFind {
   }
 }
 
+/** Known voltage differences across ideal sources. Each tree has its own
+ * reference, so separate supplies can float or be connected in series. */
+export class SourceVoltages<Net> {
+  private links = new Map<Net, { parent: Net; volts: number }>();
+
+  private find(net: Net) {
+    let offset = 0;
+    let link = this.links.get(net);
+    while (link) {
+      offset += link.volts;
+      net = link.parent;
+      link = this.links.get(net);
+    }
+    return { root: net, offset };
+  }
+
+  difference(positive: Net, negative: Net): number | null {
+    const a = this.find(positive);
+    const b = this.find(negative);
+    return a.root === b.root ? a.offset - b.offset : null;
+  }
+
+  /** Return the existing voltage if this source would close a loop. */
+  connect(positive: Net, negative: Net, volts: number): number | null {
+    const a = this.find(positive);
+    const b = this.find(negative);
+    if (a.root === b.root) return a.offset - b.offset;
+    this.links.set(a.root, { parent: b.root, volts: volts + b.offset - a.offset });
+    return null;
+  }
+}
+
 /** The editor, rule checks and simulator resolve connections from the same physical pin IDs. */
 export function buildNetlist(circuit: CircuitData, library: Record<string, ComponentDefinition>) {
   const uf = new UnionFind();
@@ -66,6 +99,7 @@ export function buildNetlist(circuit: CircuitData, library: Record<string, Compo
         else contacts.set(strip, id);
       }
     }
+    if (kind === 'esp32') uf.union(pinKey(inst.id, 'gnd1'), pinKey(inst.id, 'gnd2'));
     if (kind === 'arduino-uno') {
       for (const [a, b] of [['gnd1', 'gnd2'], ['gnd1', 'gnd3'], ['5v', 'ioref'], ['a4', 'sda'], ['a5', 'scl']]) {
         uf.union(pinKey(inst.id, a), pinKey(inst.id, b));
@@ -97,5 +131,5 @@ export function buildNetlist(circuit: CircuitData, library: Record<string, Compo
     } else namedPins.set(name, id);
   }
 
-  return { uf, pins, kindMap, wiredPins, namedPins, root: (ref: PinRef) => uf.find(key(ref)) };
+  return { uf, pins, kindMap, wiredPins, wirePins, namedPins, root: (ref: PinRef) => uf.find(key(ref)) };
 }

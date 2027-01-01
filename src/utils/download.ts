@@ -19,3 +19,10 @@ export function downloadUint8Array(
 export function readFileAsUint8Array(file: File): Promise<Uint8Array> {
   return file.arrayBuffer().then((buf) => new Uint8Array(buf));
 }
+
+export async function saveProjectExport(project: string, suffix: string, data: Uint8Array, mimeType: string) {
+  const suggestedName = `${(project.trim() || 'circuit').replace(/[^a-zA-Z0-9_-]/g, '_')}-${suffix}`;
+  if (window.electronAPI) return (await window.electronAPI.exportFile({ suggestedName, data }))?.name;
+  downloadUint8Array(data, suggestedName, mimeType);
+  return suggestedName;
+}

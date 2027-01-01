@@ -1,0 +1,35 @@
+{
+  "schemaVersion": "1.0.0",
+  "id": "servo-finger",
+  "name": "Servo finger",
+  "category": "actuator",
+  "description": "Three linked hinges with independent 50 Hz servo inputs.",
+  "dimensions": { "width": 134, "height": 26.5, "depth": 36.05 },
+  "electricalLimits": { "maxVoltageV": 6, "notes": "4.5–6 V, common ground. Ideal signal receivers; no motor load." },
+  "pins": [
+    { "id": "s3", "name": "S3", "type": "pwm", "position2D": { "x": -63, "y": -10 }, "position3D": { "x": -63, "y": 8.4, "z": -10 } },
+    { "id": "s2", "name": "S2", "type": "pwm", "position2D": { "x": -63, "y": -5 }, "position3D": { "x": -63, "y": 8.4, "z": -5 } },
+    { "id": "s1", "name": "S1", "type": "pwm", "position2D": { "x": -63, "y": 0 }, "position3D": { "x": -63, "y": 8.4, "z": 0 } },
+    { "id": "gnd", "name": "GND", "type": "ground", "position2D": { "x": -63, "y": 5 }, "position3D": { "x": -63, "y": 8.4, "z": 5 } },
+    { "id": "vcc", "name": "5V", "type": "power", "position2D": { "x": -63, "y": 10 }, "position3D": { "x": -63, "y": 8.4, "z": 10 } }
+  ],
+  "symbol2D": { "kind": "svg", "fileName": "symbol.svg" },
+  "model3D": {
+    "kind": "mesh",
+    "fileName": "model.glb",
+    "format": "glb",
+    "assetId": "servo-finger-model",
+    "scale": 1000,
+    "rotation": { "x": 0, "y": 0, "z": 0 },
+    "offset": { "x": 0, "y": 0, "z": 0 },
+    "servoRig": {
+      "powerPin": "vcc",
+      "groundPin": "gnd",
+      "joints": [
+        { "node": "Knuckle", "servoPin": "s1", "axis": { "x": 0, "y": 0, "z": 1 }, "minDeg": 0, "maxDeg": 75 },
+        { "node": "Middle", "servoPin": "s2", "axis": { "x": 0, "y": 0, "z": 1 }, "minDeg": 0, "maxDeg": 100 },
+        { "node": "Tip", "servoPin": "s3", "axis": { "x": 0, "y": 0, "z": 1 }, "minDeg": 0, "maxDeg": 60 }
+      ]
+    }
+  }
+}

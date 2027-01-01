@@ -4,20 +4,27 @@ import type {
   PointerEvent as ReactPointerEvent,
   WheelEvent as ReactWheelEvent,
 } from 'react';
-import { useCircuitStore } from '../store/useCircuitStore';
+import { focusedIssue, useCircuitStore } from '../store/useCircuitStore';
+import { shortcutTitle, useShortcuts } from '../store/useShortcuts';
 import { contactStrip } from '../data/breadboard';
-import type { PinRef, PinType, Vec2 } from '../types/circuit';
-import { drawingLibrary } from '../utils/drawing';
+import { useTutorialHint } from './tutorialHint';
+import type { PinRef, Vec2 } from '../types/circuit';
+import { drawingLibrary, locateIssue, PIN_COLORS, svgToDataUri, type IssueLocation } from '../utils/drawing';
+import { markers } from '../simulation/probes';
 import { findPin, getPinWorld2D } from '../utils/geometry';
+import { layoutNets } from '../utils/netLayout';
 import { computePinCallouts } from '../utils/pinLabels';
-import { getCircuitBounds2D, routeCircuitWires } from '../utils/wireRouting';
+import { routeCircuitWires } from '../utils/wireRouting';
 import {
   getWireDisplayLabel,
   samePinRef,
   validateReconnectWireEnd,
 } from '../utils/wiringRules';
 import { PartContextMenu, type PartContextMenuState } from './PartContextMenu';
-import { BreadboardSurface, SchematicSymbol } from './CircuitSymbols';
+import { BreadboardSurface, PartSymbol } from './CircuitSymbols';
+import { PinLegends } from './PinDiagram';
+import { BusSpines, NetTags } from './NetDrawing';
+import { IssueMarker } from './Icons';
 
 const WIRE_SNAP_THRESHOLD_2D = 6.0; // mm
 const WIRE_DRAG_START_PX = 4;
@@ -36,42 +43,38 @@ interface WireEndDrag2D {
   blockedTarget: { pinRef: PinRef; pos: Vec2; message: string } | null;
 }
 
-const PIN_COLORS: Record<PinType, string> = {
-  power: '#dc2626',
-  ground: '#71717a',
-  digital: '#3b82f6',
-  analog: '#8b5cf6',
-  pwm: '#059669',
-  communication: '#d97706',
-  passive: '#a1a1aa',
-};
-
-function svgToDataUri(svg: string): string {
-  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
-}
-
 export function Editor2D() {
+  const { step: guide, highlight } = useTutorialHint();
   const circuit = useCircuitStore((s) => s.circuit);
   const physicalLibrary = useCircuitStore((s) => s.library);
   const drawingMode = useCircuitStore((s) => s.drawingMode);
   const setDrawingMode = useCircuitStore((s) => s.setDrawingMode);
+  const keys = useShortcuts((s) => s.keys);
   const schematic = drawingMode === 'schematic';
   const library = useMemo(() => drawingLibrary(physicalLibrary, drawingMode), [physicalLibrary, drawingMode]);
   const theme = useCircuitStore((s) => s.theme);
-  const selectedInstanceId = useCircuitStore((s) => s.selectedInstanceId);
-  const selectedWireId = useCircuitStore((s) => s.selectedWireId);
+  const selectedInstanceIds = useCircuitStore((s) => s.selectedInstanceIds);
+  const selectedWireIds = useCircuitStore((s) => s.selectedWireIds);
+  const selectedParts = useMemo(() => new Set(selectedInstanceIds), [selectedInstanceIds]);
+  const selectedWires = useMemo(() => new Set(selectedWireIds), [selectedWireIds]);
   const pendingWireStart = useCircuitStore((s) => s.pendingWireStart);
+  const instrument = useCircuitStore((s) => s.instrument);
+  const probes = useCircuitStore((s) => s.probes);
   const wireColor = useCircuitStore((s) => s.wireColor);
   const simulationRunning = useCircuitStore((s) => s.simulationRunning);
   const simulationPaused = useCircuitStore((s) => s.simulationPaused);
   const simulationActive = simulationRunning || simulationPaused;
   const simulationResult = useCircuitStore((s) => s.simulationResult);
   const fitViewNonce = useCircuitStore((s) => s.fitViewNonce);
+  const issue = useCircuitStore(focusedIssue);
 
   const selectInstance = useCircuitStore((s) => s.selectInstance);
   const selectWire = useCircuitStore((s) => s.selectWire);
+  const selectItems = useCircuitStore((s) => s.selectItems);
+  const inspectNet = useCircuitStore((s) => s.inspectNet);
   const moveInstance = useCircuitStore((s) => s.moveInstance);
   const toggleSwitch = useCircuitStore((s) => s.toggleSwitch);
+  const holdButton = useCircuitStore((s) => s.holdButton);
   const beginTransaction = useCircuitStore((s) => s.beginTransaction);
   const commitTransaction = useCircuitStore((s) => s.commitTransaction);
   const handlePinClick = useCircuitStore((s) => s.handlePinClick);
@@ -82,6 +85,7 @@ export function Editor2D() {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [viewBox, setViewBox] = useState({ x: -105, y: -72, w: 205, h: 145 });
   const [mouseWorld, setMouseWorld] = useState<Vec2>({ x: 0, y: 0 });
+  const [marquee, setMarquee] = useState<{ x: number; y: number; width: number; height: number } | null>(null);
   const [hoveredPin, setHoveredPin] = useState<{
     label: string;
     instanceId: string;
@@ -96,7 +100,8 @@ export function Editor2D() {
   const dragStateRef = useRef<
     | { mode: 'none' }
     | { mode: 'pan'; startClient: Vec2; startViewBox: { x: number; y: number; w: number; h: number } }
-    | { mode: 'instance'; instanceId: string; offset: Vec2 }
+    | { mode: 'marquee'; origin: Vec2; additive: boolean }
+    | { mode: 'instance'; instanceId: string; offset: Vec2; startClient: Vec2; moved: boolean }
     | { mode: 'wire-end' }
   >({ mode: 'none' });
 
@@ -128,14 +133,17 @@ export function Editor2D() {
     return counts;
   }, [circuit.wires]);
 
-  const fitViewToCircuit = useCallback(() => {
-    const bounds = getCircuitBounds2D(circuit.instances, library, routedWires);
+  const { bounds, tags, spines } = useMemo(() => layoutNets(circuit, library, routedWires, schematic),
+    [circuit, library, routedWires, schematic]);
+  const issueLocation = useMemo(() => issue && locateIssue(issue.target, circuit, library, routedWires),
+    [issue, circuit, library, routedWires]);
+  const fitViewToCircuit = useCallback((location?: IssueLocation | null) => {
     const padX = 24;
     const padY = 26;
-    const bw = Math.max(96, bounds.maxX - bounds.minX + padX * 2);
-    const bh = Math.max(76, bounds.maxY - bounds.minY + padY * 2);
-    const cx = (bounds.minX + bounds.maxX) / 2;
-    const cy = (bounds.minY + bounds.maxY) / 2;
+    const bw = location?.span ?? Math.max(96, bounds.maxX - bounds.minX + padX * 2);
+    const bh = location?.span ?? Math.max(76, bounds.maxY - bounds.minY + padY * 2);
+    const cx = location?.x ?? (bounds.minX + bounds.maxX) / 2;
+    const cy = location?.y ?? (bounds.minY + bounds.maxY) / 2;
 
     const svg = svgRef.current;
     const aspect =
@@ -155,7 +163,7 @@ export function Editor2D() {
       w: vw,
       h: vh,
     });
-  }, [circuit.instances, library, routedWires]);
+  }, [bounds]);
 
   // Fit on initial mount and whenever a project is loaded/reset (fitViewNonce)
   const lastFit = useRef('');
@@ -164,10 +172,10 @@ export function Editor2D() {
     if (lastFit.current === key) return;
     const id = window.requestAnimationFrame(() => {
       lastFit.current = key;
-      fitViewToCircuit();
+      fitViewToCircuit(issueLocation);
     });
     return () => window.cancelAnimationFrame(id);
-  }, [drawingMode, fitViewNonce, fitViewToCircuit]);
+  }, [drawingMode, fitViewNonce, fitViewToCircuit, issueLocation]);
 
   function zoomBy(factor: number) {
     setViewBox((vb) => {
@@ -266,7 +274,9 @@ export function Editor2D() {
     e.stopPropagation();
     setContextMenu(null);
     if (e.button !== 0) return;
-    selectWire(wireId);
+    const toggle = e.shiftKey || e.ctrlKey || e.metaKey;
+    selectWire(wireId, toggle);
+    if (toggle) return;
 
     const wire = circuit.wires.find((w) => w.id === wireId);
     if (!wire) return;
@@ -317,33 +327,42 @@ export function Editor2D() {
       cancelPendingWire();
       return;
     }
-    selectInstance(null);
-    selectWire(null);
-    dragStateRef.current = {
-      mode: 'pan',
-      startClient: { x: e.clientX, y: e.clientY },
-      startViewBox: { ...viewBox },
-    };
+    if (e.button === 1 || e.altKey) {
+      dragStateRef.current = {
+        mode: 'pan', startClient: { x: e.clientX, y: e.clientY }, startViewBox: { ...viewBox },
+      };
+    } else {
+      const additive = e.shiftKey || e.ctrlKey || e.metaKey;
+      if (!additive) selectItems([]);
+      dragStateRef.current = { mode: 'marquee', origin: clientToWorld(e.clientX, e.clientY), additive };
+    }
     e.currentTarget.setPointerCapture(e.pointerId);
   }
 
   function onCanvasPointerMove(e: ReactPointerEvent<SVGSVGElement>) {
     const world = clientToWorld(e.clientX, e.clientY);
-    setMouseWorld(world);
+    if (pendingWireStart) setMouseWorld(world);
 
     const drag = dragStateRef.current;
     if (drag.mode === 'pan') {
       const svg = svgRef.current;
       if (!svg) return;
-      const rect = svg.getBoundingClientRect();
-      const dx = ((e.clientX - drag.startClient.x) / Math.max(1, rect.width)) * drag.startViewBox.w;
-      const dy = ((e.clientY - drag.startClient.y) / Math.max(1, rect.height)) * drag.startViewBox.h;
+      const scale = svg.getScreenCTM()?.a || 1;
+      const dx = (e.clientX - drag.startClient.x) / scale;
+      const dy = (e.clientY - drag.startClient.y) / scale;
       setViewBox({
         ...drag.startViewBox,
         x: drag.startViewBox.x - dx,
         y: drag.startViewBox.y - dy,
       });
+    } else if (drag.mode === 'marquee') {
+      setMarquee({
+        x: Math.min(world.x, drag.origin.x), y: Math.min(world.y, drag.origin.y),
+        width: Math.abs(world.x - drag.origin.x), height: Math.abs(world.y - drag.origin.y),
+      });
     } else if (drag.mode === 'instance') {
+      if (!drag.moved && Math.hypot(e.clientX - drag.startClient.x, e.clientY - drag.startClient.y) < 3) return;
+      drag.moved = true;
       moveInstance(
         drag.instanceId,
         {
@@ -380,11 +399,22 @@ export function Editor2D() {
   }
 
   function onCanvasPointerUp(e: ReactPointerEvent<SVGSVGElement>) {
-    if (dragStateRef.current.mode === 'instance') {
+    const drag = dragStateRef.current;
+    if (drag.mode === 'marquee') {
+      const end = clientToWorld(e.clientX, e.clientY);
+      const inside = (p: Vec2) => p.x >= Math.min(drag.origin.x, end.x) && p.x <= Math.max(drag.origin.x, end.x)
+        && p.y >= Math.min(drag.origin.y, end.y) && p.y <= Math.max(drag.origin.y, end.y);
+      if (e.type !== 'pointercancel' && Math.hypot(end.x - drag.origin.x, end.y - drag.origin.y) > 0.5) {
+        selectItems(circuit.instances.filter((i) => inside(i.position)).map((i) => i.id),
+          circuit.wires.filter((w) => routedWires[w.id]?.points.every(inside)).map((w) => w.id), drag.additive);
+      }
+      setMarquee(null);
+    } else if (drag.mode === 'instance') {
       commitTransaction();
-    } else if (dragStateRef.current.mode === 'wire-end' && wireDragRef.current) {
+      if (!drag.moved) selectInstance(drag.instanceId);
+    } else if (drag.mode === 'wire-end' && wireDragRef.current) {
       const wd = wireDragRef.current;
-      if (wd.active) {
+      if (wd.active && e.type !== 'pointercancel') {
         if (wd.snapTarget && !samePinRef(wd.snapTarget.pinRef, wd.originalPin)) {
           reconnectWireEnd(wd.wireId, wd.end, wd.snapTarget.pinRef);
         } else if (wd.blockedTarget && !samePinRef(wd.blockedTarget.pinRef, wd.originalPin)) {
@@ -404,21 +434,33 @@ export function Editor2D() {
     e: ReactPointerEvent<SVGGElement>,
     instanceId: string,
     instX: number,
-    instY: number
+    instY: number,
+    momentary = false
   ) {
     e.stopPropagation();
     setContextMenu(null);
     if (e.button !== 0) return;
-    selectInstance(instanceId);
+    if (e.shiftKey || e.ctrlKey || e.metaKey) {
+      selectInstance(instanceId, true);
+      return;
+    }
+    if (!selectedParts.has(instanceId)) selectInstance(instanceId);
+    if (momentary) {
+      holdButton(instanceId, e.pointerId);
+      return;
+    }
     beginTransaction();
     const world = clientToWorld(e.clientX, e.clientY);
     dragStateRef.current = {
       mode: 'instance',
       instanceId,
+      startClient: { x: e.clientX, y: e.clientY }, moved: false,
       offset: { x: world.x - instX, y: world.y - instY },
     };
     try {
-      svgRef.current?.setPointerCapture(e.pointerId);
+      // Keep clicks on the part (including a switch double-click). Drag
+      // events still bubble to the canvas, even outside the part's bounds.
+      e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
       // Synthetic pointer events without an active pointer ID cannot be captured
     }
@@ -430,7 +472,7 @@ export function Editor2D() {
   ) {
     e.preventDefault();
     e.stopPropagation();
-    selectInstance(instanceId);
+    if (!selectedParts.has(instanceId)) selectInstance(instanceId);
     setContextMenu({
       instanceId,
       clientX: e.clientX,
@@ -463,8 +505,9 @@ export function Editor2D() {
     <div className="editor-pane drawing-pane">
       <div className="pane-header">
         <div className="drawing-switch" role="group" aria-label="Circuit drawing">
-          <button aria-pressed={!schematic} onClick={() => setDrawingMode('breadboard')}>Breadboard</button>
-          <button aria-pressed={schematic} onClick={() => setDrawingMode('schematic')}>Schematic</button>
+          <button title={shortcutTitle(keys, 'breadboard')} aria-pressed={!schematic} {...highlight('breadboard')}
+            onClick={() => setDrawingMode('breadboard')}>Breadboard</button>
+          <button title={shortcutTitle(keys, 'schematic')} aria-pressed={schematic} {...highlight('schematic')} onClick={() => setDrawingMode('schematic')}>Schematic</button>
         </div>
         <div className="pane-controls">
           <button
@@ -485,7 +528,7 @@ export function Editor2D() {
           </button>
           <button
             className="pane-tool-btn"
-            onClick={fitViewToCircuit}
+            onClick={() => fitViewToCircuit()}
             title="Fit circuit to 2D view"
           >
             Fit
@@ -532,13 +575,15 @@ export function Editor2D() {
           </g>
         ))}
 
+        <BusSpines spines={spines} />
+
         {/* Routed Orthogonal Wires (drawn cleanly around components with crossing halos) */}
         {circuit.wires.map((wire, wireIdx) => {
           const routed = routedWires[wire.id];
           if (!routed) return null;
 
           const d = routed.svgPath;
-          const isSelected = selectedWireId === wire.id;
+          const isSelected = selectedWires.has(wire.id);
           const isBeingDragged = Boolean(wireDrag?.active && wireDrag.wireId === wire.id);
           const wireSim = simulationActive ? simulationResult?.wires[wire.id] : undefined;
           const wireLabel = getWireDisplayLabel(wire, wireIdx);
@@ -549,11 +594,13 @@ export function Editor2D() {
               key={wire.id}
               className="wire-2d"
               data-wire={wire.id}
+              data-selected={isSelected}
               style={{
                 cursor: isBeingDragged ? 'grabbing' : 'grab',
                 opacity: isBeingDragged ? 0.25 : 1,
               }}
               onPointerDown={(e) => onWirePointerDown(e, wire.id)}
+              onContextMenu={(e) => { e.preventDefault(); inspectNet({ wireId: wire.id }); }}
             >
               {/* Invisible wide hit target */}
               <path d={d} fill="none" stroke="transparent" strokeWidth="5.5" />
@@ -701,17 +748,14 @@ export function Editor2D() {
           const def = library[inst.componentId];
           if (!def) return null;
           const board = def.model3D.builtinType === 'breadboard';
-          const isSelected = selectedInstanceId === inst.id;
+          const isSelected = selectedParts.has(inst.id);
           const w = def.dimensions.width;
           const h = def.dimensions.depth;
           const uri = symbolUris[def.id];
           const sim = simulationActive ? simulationResult?.components[inst.id] : undefined;
           const isSwitch =
             def.model3D.builtinType === 'switch' || def.id === 'builtin-switch';
-          const switchClosed = inst.properties?.closed ?? false;
-          const isLed = def.model3D.builtinType === 'led' || def.id === 'builtin-led';
-          const isMotor =
-            def.model3D.builtinType === 'dc-motor' || def.id === 'builtin-dc-motor';
+          const momentary = def.model3D.builtinType === 'button' && simulationActive;
           const callouts = schematic || board ? [] : computePinCallouts(def);
           const hasDenseTop = callouts.some((c) => c.side === 'top' && c.isDenseRow);
           const hasDenseBottom = callouts.some((c) => c.side === 'bottom' && c.isDenseRow);
@@ -722,18 +766,19 @@ export function Editor2D() {
             <g
               key={inst.id}
               data-part={inst.id}
+              data-group={inst.groupId}
               data-selected={isSelected}
               transform={`translate(${inst.position.x}, ${inst.position.y}) rotate(${inst.rotationDeg})`}
               onPointerDown={(e) =>
-                onInstancePointerDown(e, inst.id, inst.position.x, inst.position.y)
+                onInstancePointerDown(e, inst.id, inst.position.x, inst.position.y, momentary)
               }
               onContextMenu={(e) => onInstanceContextMenu(e, inst.id)}
               onDoubleClick={(e) => {
-                if (!isSwitch) return;
+                if (!isSwitch || (e.target as Element).closest('[data-pin]')) return;
                 e.stopPropagation();
                 toggleSwitch(inst.id);
               }}
-              style={{ cursor: 'grab' }}
+              style={{ cursor: momentary ? 'pointer' : 'grab' }}
             >
               {/* Limit exceeded warning halo */}
               {sim?.limitExceeded && (
@@ -748,6 +793,9 @@ export function Editor2D() {
                   strokeWidth="1.4"
                 />
               )}
+
+              {guide?.part === inst.id && !isSelected && <rect pointerEvents="none" x={-w / 2 - 2} y={-h / 2 - 2}
+                width={w + 4} height={h + 4} rx="2.5" fill="none" stroke="var(--warn-text)" strokeWidth="0.9" strokeDasharray="2 1" />}
 
               {/* Selection halo */}
               {isSelected && (
@@ -764,76 +812,12 @@ export function Editor2D() {
                 />
               )}
 
-              {/* 2D Symbol */}
-              {board ? null : schematic ? (
-                <SchematicSymbol def={def} instance={inst} lit={sim?.ledLit} />
-              ) : uri ? (
-                <image
-                  href={uri}
-                  x={-w / 2}
-                  y={-h / 2}
-                  width={w}
-                  height={h}
-                  preserveAspectRatio="none"
-                />
-              ) : (
-                <rect
-                  x={-w / 2}
-                  y={-h / 2}
-                  width={w}
-                  height={h}
-                  rx="2"
-                  fill="#1e293b"
-                  stroke="#64748b"
-                  strokeWidth="0.8"
-                />
-              )}
+              <PartSymbol def={def} instance={inst} schematic={schematic} uri={uri} sim={sim} />
 
-              {/* Dynamic 2D Switch lever overlay */}
-              {!schematic && isSwitch && (
-                <line
-                  x1={-8}
-                  y1={0}
-                  x2={switchClosed ? 8 : 6}
-                  y2={switchClosed ? 0 : -5.5}
-                  stroke={switchClosed ? '#10b981' : '#f59e0b'}
-                  strokeWidth="1.6"
-                  strokeLinecap="round"
-                  pointerEvents="none"
-                />
-              )}
-
-              {/* Dynamic 2D LED lit indicator (crisp CAD fill, no neon glow) */}
-              {!schematic && isLed && sim?.ledLit && (
-                <circle
-                  cx="0"
-                  cy="0"
-                  r={2.5}
-                  fill="#ef4444"
-                  stroke="#fca5a5"
-                  strokeWidth="0.6"
-                  fillOpacity={0.45 + (sim.ledBrightness ?? 0.5) * 0.55}
-                  pointerEvents="none"
-                />
-              )}
-
-              {/* Dynamic 2D DC Motor spinning rotor overlay */}
-              {!schematic && isMotor && sim && (sim.motorRpm ?? 0) !== 0 && (
-                <g pointerEvents="none">
-                  <g>
-                    <line x1="-8" y1="0" x2="8" y2="0" stroke="#38bdf8" strokeWidth="1.4" strokeLinecap="round" />
-                    <line x1="0" y1="-8" x2="0" y2="8" stroke="#38bdf8" strokeWidth="1.4" strokeLinecap="round" />
-                    <animateTransform
-                      attributeName="transform"
-                      type="rotate"
-                      from={sim.motorRpm! > 0 ? '0 0 0' : '360 0 0'}
-                      to={sim.motorRpm! > 0 ? '360 0 0' : '0 0 0'}
-                      dur={`${Math.max(0.2, 2400 / Math.max(200, Math.abs(sim.motorRpm!)))}s`}
-                      repeatCount="indefinite"
-                    />
-                  </g>
-                </g>
-              )}
+              {sim?.burntOut && <g data-fault="burnt-out" pointerEvents="none">
+                <circle r={schematic ? 4.8 : 3} fill="#211b1a" stroke="#f87171" strokeWidth="0.5" />
+                <path d="M-1.6 -1.6L1.6 1.6M-1.6 1.6L1.6 -1.6" stroke="#fb923c" strokeWidth="0.7" />
+              </g>}
 
               {/* Instance label */}
               <text
@@ -846,7 +830,7 @@ export function Editor2D() {
                 fill={isSelected ? labelSelectedColor : labelColor}
                 pointerEvents="none"
               >
-                {inst.label}
+                {inst.label}{inst.groupId ? ' ⧉' : ''}
               </text>
 
               {/* Simulation readout badge under component */}
@@ -894,43 +878,7 @@ export function Editor2D() {
               )}
 
               {/* Every Pin: leader line + always-visible non-overlapping label + interactive pad */}
-              {callouts.map((callout) => (
-                  <g key={callout.pin.id}>
-                    {/* Leader line from pin to callout label */}
-                    <line
-                      x1={callout.px}
-                      y1={callout.py}
-                      x2={callout.elbowX}
-                      y2={callout.elbowY}
-                      stroke={leaderColor}
-                      strokeWidth="0.28"
-                      pointerEvents="none"
-                    />
-                    {/* Always-visible pin label with subtle canvas-color halo so wires never obscure text */}
-                    <text
-                      x={callout.labelX}
-                      y={callout.labelY}
-                      transform={
-                        callout.rotationDeg !== 0
-                          ? `rotate(${callout.rotationDeg} ${callout.labelX} ${callout.labelY})`
-                          : undefined
-                      }
-                      textAnchor={callout.textAnchor}
-                      dominantBaseline="central"
-                      fontSize={callout.isDenseRow ? '1.85' : '2.15'}
-                      fontWeight="600"
-                      fontFamily="ui-monospace, monospace"
-                      fill={pinTextColor}
-                      stroke={canvasBg}
-                      strokeWidth="0.9"
-                      strokeLinejoin="round"
-                      style={{ paintOrder: 'stroke fill' }}
-                      pointerEvents="none"
-                    >
-                      {callout.label}
-                    </text>
-                  </g>
-              ))}
+              <PinLegends callouts={callouts} leader={leaderColor} ink={pinTextColor} background={canvasBg} />
 
               {def.pins.map((pin) => {
                 const isPendingStart = pendingWireStart?.instanceId === inst.id && pendingWireStart.pinId === pin.id;
@@ -944,11 +892,17 @@ export function Editor2D() {
                       key={pin.id}
                       data-pin={pin.id}
                       aria-label={`${inst.label} ${pin.name}`}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        inspectNet({ instanceId: inst.id, pinId: pin.id });
+                      }}
                       transform={`translate(${pin.position2D.x}, ${pin.position2D.y})`}
                       style={{ cursor: 'crosshair' }}
                       onPointerDown={(e) => {
                         e.stopPropagation();
                         if (e.button !== 0) return;
+                        setMouseWorld(worldPin);
                         handlePinClick({ instanceId: inst.id, pinId: pin.id });
                       }}
                       onPointerEnter={() =>
@@ -962,6 +916,8 @@ export function Editor2D() {
                       onPointerLeave={() => setHoveredPin(null)}
                     >
                       <circle r={board ? 1.24 : 1.4} fill="transparent" />
+                      {guide?.pins?.some((p) => p.instanceId === inst.id && p.pinId === pin.id) && <circle
+                        r={schematic ? 2.6 : 1.5} fill="transparent" stroke="var(--warn-text)" strokeWidth="0.65" />}
                       {wireCount >= 2 && (
                         <circle
                           r="1.35"
@@ -982,6 +938,24 @@ export function Editor2D() {
             </g>
           );
         })}
+
+        <NetTags tags={tags} inspect={inspectNet} />
+        {instrument && circuit.instances.map((inst) => markers(instrument, probes, inst.id).map(({ id, pinId, color }, i) => {
+          const pin = findPin(library[inst.componentId], pinId);
+          if (!pin) return null;
+          const { x, y } = getPinWorld2D(inst, pin);
+          const dx = id === 'COM' ? 4 : -4, dy = -6 - i * 2;
+          return <g key={id} data-probe={id} transform={`translate(${x},${y})`} pointerEvents="none">
+            <circle r="1.55" fill="none" stroke={color} strokeWidth="0.65" />
+            <path d={`M0 0L${dx} ${dy}`} stroke={color} strokeWidth="0.65" />
+            <circle cx={dx} cy={dy} r="2.15" stroke="#16181d" strokeWidth="0.24" fill={color} />
+            <text x={dx} y={dy + 0.92} textAnchor="middle" fontSize="2.7" fontWeight="800" fill="#16181d">{id === 'COM' ? '−' : id}</text>
+          </g>;
+        }))}
+        {issue && issueLocation && <IssueMarker data-check-target={issue.code} className={`check-${issue.severity}`}
+          x={issueLocation.x - 3} y={issueLocation.y - 3} size={6} />}
+        {marquee && <rect {...marquee} fill="var(--accent-soft)" stroke="var(--accent)" vectorEffect="non-scaling-stroke"
+          pointerEvents="none" strokeDasharray="4 2" />}
 
         {/* Pin Tooltip */}
         {hoveredPin && (

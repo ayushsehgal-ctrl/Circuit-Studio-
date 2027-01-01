@@ -460,7 +460,10 @@ function createArduinoCliService(app) {
       };
     }
 
-    const tempRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'cs-ino-'));
+    // macOS exposes /var as a symlink to /private/var. Use the physical path
+    // consistently for the CLI, ELF source locations and debugger images.
+    const tempDir = process.platform === 'darwin' ? await fs.promises.realpath(os.tmpdir()) : os.tmpdir();
+    const tempRoot = await fs.promises.mkdtemp(path.join(tempDir, 'cs-ino-'));
     const buildDir = path.join(tempRoot, '.build');
     const cleanUp = () => fs.promises.rm(tempRoot, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
     let attached = false;

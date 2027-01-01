@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
 // Generates a crisp 256x256 PNG-in-ICO Windows app icon (teal/sky gradient badge with lightning bolt)
@@ -137,9 +138,26 @@ function buildIco(sizes) {
   return Buffer.concat([header, ...entries, ...images.map((i) => i.data)]);
 }
 
-const outDir = path.resolve(process.cwd(), 'build');
-fs.mkdirSync(outDir, { recursive: true });
-const ico = buildIco([16, 32, 48, 256]);
-fs.writeFileSync(path.join(outDir, 'icon.ico'), ico);
-fs.writeFileSync(path.join(outDir, 'icon.png'), renderIconPng(256));
-console.log('Generated build/icon.ico and build/icon.png');
+// macOS icon family, including the Retina variants. Render directly at each
+// resolution rather than scaling the Windows icon up to 1024 pixels.
+export function buildIcns() {
+  function chunk(type, data) {
+    const header = Buffer.alloc(8);
+    header.write(type, 'ascii');
+    header.writeUInt32BE(8 + data.length, 4);
+    return Buffer.concat([header, data]);
+  }
+  const sizes = { icp4: 16, icp5: 32, icp6: 64, ic07: 128, ic08: 256, ic09: 512,
+    ic10: 1024, ic11: 32, ic12: 64, ic13: 256, ic14: 512 };
+  const images = Object.entries(sizes).map(([type, size]) => chunk(type, renderIconPng(size)));
+  return chunk('icns', Buffer.concat(images));
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const outDir = path.resolve(process.cwd(), 'build');
+  fs.mkdirSync(outDir, { recursive: true });
+  const ico = buildIco([16, 32, 48, 256]);
+  fs.writeFileSync(path.join(outDir, 'icon.ico'), ico);
+  fs.writeFileSync(path.join(outDir, 'icon.png'), renderIconPng(256));
+  console.log('Generated build/icon.ico and build/icon.png');
+}

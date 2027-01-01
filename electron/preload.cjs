@@ -4,6 +4,16 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('electronAPI', {
   isDesktop: true,
+  isMac: process.platform === 'darwin',
+  openDatasheet: (url) => ipcRenderer.invoke('component:datasheet', url),
+  exportFile: (args) => ipcRenderer.invoke('project:export', args),
+  pcb: {
+    available: () => ipcRenderer.invoke('pcb:available'),
+    route: (args) => ipcRenderer.invoke('pcb:route', args),
+    cancel: () => ipcRenderer.invoke('pcb:cancel'),
+    open: (type) => ipcRenderer.invoke('pcb:open', type),
+    save: (args) => ipcRenderer.invoke('pcb:save', args),
+  },
 
   openCspDialog: () => ipcRenderer.invoke('dialog:open-csp'),
   saveCspDialog: (args) => ipcRenderer.invoke('dialog:save-csp', args),
@@ -21,7 +31,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     choose: (reset) => ipcRenderer.invoke('sketchbook:choose', reset),
     show: () => ipcRenderer.invoke('sketchbook:show'),
   },
-  consumePendingCsp: () => ipcRenderer.invoke('file:consume-pending-csp'),
+  rendererReady: () => ipcRenderer.send('app:renderer-ready'),
 
   setDirtyState: (dirty, projectName) => {
     ipcRenderer.send('app:set-dirty-state', {
@@ -30,9 +40,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     });
   },
 
-  confirmClose: () => {
-    ipcRenderer.send('app:confirm-close');
-  },
+  confirmClose: (saved) => ipcRenderer.send('app:confirm-close', saved),
 
   onOpenCspExternal: (callback) => {
     const listener = (_event, payload) => callback(payload);

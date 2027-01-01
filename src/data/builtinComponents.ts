@@ -1,5 +1,7 @@
 import type { ComponentDefinition } from '../types/circuit';
 import { BREADBOARD } from './breadboard';
+import { LAB_PARTS } from './labParts';
+import { MODULES } from './modules';
 
 const ARDUINO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-34.3 -26.65 68.6 53.3" width="68.6" height="53.3">
   <!-- Arduino Uno R3 PCB outline with iconic right-edge notches -->
@@ -94,6 +96,8 @@ export const BUILTIN_COMPONENTS: ComponentDefinition[] = [
     schemaVersion: '1.0.0',
     id: 'builtin-arduino-uno',
     name: 'Arduino Uno R3',
+    manufacturer: 'Arduino', partNumber: 'A000066',
+    datasheetUrl: 'https://docs.arduino.cc/resources/datasheets/A000066-datasheet.pdf',
     category: 'microcontroller',
     description: 'ATmega328P microcontroller board (68.6 × 53.3 mm) with full digital, PWM, analog, and power headers at 2.54 mm pitch.',
     dimensions: { width: 68.6, height: 14, depth: 53.3 },
@@ -287,7 +291,7 @@ export const BUILTIN_COMPONENTS: ComponentDefinition[] = [
     id: 'builtin-switch',
     name: 'Switch (SPST)',
     category: 'control',
-    description: 'Single-pole single-throw toggle switch. Click in Inspector or canvas to open/close.',
+    description: 'Single-pole single-throw toggle switch. Double-click the switch or use the Switch button in Properties to open or close it.',
     dimensions: { width: 26, height: 10, depth: 14 },
     electricalLimits: {
       maxVoltageV: 30,
@@ -313,4 +317,6 @@ export const BUILTIN_COMPONENTS: ComponentDefinition[] = [
     },
     isBuiltin: true,
   },
+  ...LAB_PARTS,
+  ...MODULES,
 ];

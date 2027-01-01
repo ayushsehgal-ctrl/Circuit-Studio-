@@ -1,8 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useCircuitStore } from '../store/useCircuitStore';
+import { shortcutLabel, useShortcuts } from '../store/useShortcuts';
 import {
   formatWireEndpoints,
   getWireDisplayLabel,
+  hasPartConnections,
   validateInsertInWire,
 } from '../utils/wiringRules';
 
@@ -24,8 +26,12 @@ export function PartContextMenu({
   const insertPartInWire = useCircuitStore((s) => s.insertPartInWire);
   const swapPartWireDirection = useCircuitStore((s) => s.swapPartWireDirection);
   const openArduinoIde = useCircuitStore((s) => s.openArduinoIde);
-  const rotateInstance = useCircuitStore((s) => s.rotateInstance);
-  const deleteInstance = useCircuitStore((s) => s.deleteInstance);
+  const rotateSelection = useCircuitStore((s) => s.rotateSelection);
+  const deleteSelection = useCircuitStore((s) => s.deleteSelection);
+  const copySelection = useCircuitStore((s) => s.copySelection);
+  const groupSelection = useCircuitStore((s) => s.groupSelection);
+  const multi = useCircuitStore((s) => s.selectedInstanceIds.length > 1);
+  const keys = useShortcuts((s) => s.keys);
 
   const [showWirePicker, setShowWirePicker] = useState(false);
   const [reversed, setReversed] = useState(false);
@@ -74,10 +80,6 @@ export function PartContextMenu({
   }, [onClose]);
 
   if (!inst || !def) return null;
-
-  const hasAttachedWires = circuit.wires.some(
-    (w) => w.from.instanceId === inst.id || w.to.instanceId === inst.id
-  );
 
   const pin0Name = isTwoPin ? def.pins[0].name : '';
   const pin1Name = isTwoPin ? def.pins[1].name : '';
@@ -183,7 +185,7 @@ export function PartContextMenu({
             </div>
           )}
 
-          {hasAttachedWires && (
+          {hasPartConnections(circuit, inst.id) && (
             <button
               type="button"
               className="cad-context-item"
@@ -202,30 +204,37 @@ export function PartContextMenu({
         </>
       )}
 
+      <button className="cad-context-item" onClick={() => { copySelection(); onClose(); }} role="menuitem">
+        Copy selection<span className="cad-context-hint">{shortcutLabel(keys.copy[0])}</span>
+      </button>
+      {multi && <button className="cad-context-item" onClick={() => { groupSelection(Boolean(inst.groupId)); onClose(); }} role="menuitem">
+        {inst.groupId ? 'Ungroup' : 'Group selection'}
+        <span className="cad-context-hint">{shortcutLabel(inst.groupId ? keys.ungroup[0] : keys.group[0])}</span>
+      </button>}
       <button
         type="button"
         className="cad-context-item"
         onClick={() => {
-          rotateInstance(inst.id, 90);
+          rotateSelection(90);
           onClose();
         }}
         role="menuitem"
       >
         <span>Rotate +90°</span>
-        <span className="cad-context-hint">R</span>
+        <span className="cad-context-hint">{shortcutLabel(keys.rotate[0])}</span>
       </button>
 
       <button
         type="button"
         className="cad-context-item danger"
         onClick={() => {
-          deleteInstance(inst.id);
+          deleteSelection();
           onClose();
         }}
         role="menuitem"
       >
         <span>Delete</span>
-        <span className="cad-context-hint">Del</span>
+        <span className="cad-context-hint">{shortcutLabel(keys.delete[0])}</span>
       </button>
     </div>
   );

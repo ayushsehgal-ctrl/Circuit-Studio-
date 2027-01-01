@@ -1,33 +1,72 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { useCircuitStore } from '../store/useCircuitStore';
 import { AvrWorkerClient } from './avrWorkerClient';
+import { channels, probeKey } from './probes';
+import { intervalFor } from './trace';
+
+/** Project the live contacts into the worker and unpowered meter only. */
+export function useSimulationCircuit() {
+  const circuit = useCircuitStore((s) => s.circuit);
+  const { instances, wires, netLabels, buses } = circuit;
+  const library = useCircuitStore((s) => s.library);
+  const holds = useCircuitStore((s) => s.buttonHolds);
+  return useMemo(() => {
+    const pressed = new Set(holds.values());
+    // PCB-only edits need neither a worker message nor a new solver topology.
+    const parts = !holds.size ? instances : instances.map((inst) => library[inst.componentId]?.model3D.builtinType === 'button'
+      ? { ...inst, properties: { closed: pressed.has(inst.id) } } : inst);
+    return { instances: parts, wires, netLabels, buses };
+  }, [instances, wires, netLabels, buses, holds, library]);
+}
 
 /**
- * Coordinates the avr8js Web Worker with the Zustand circuit store & DC solver.
+ * Coordinates the shared transient/avr8js worker with the circuit store.
  * - Loads/unloads .hex firmware for all Arduino Uno instances in the circuit.
  * - Starts/pauses/resets the worker in sync with Run / Pause / Reset / Stop controls.
- * - Feeds DC-solved digital input voltages (e.g. switches) back into the AVR GPIO ports.
+ * - Sends one electrical configuration per edit; input feedback stays in the worker.
  * - Streams Serial TX output into the store's Serial Monitor log.
  */
 export function useAvrSimulation() {
-  const circuit = useCircuitStore((s) => s.circuit);
+  const circuit = useSimulationCircuit();
   const library = useCircuitStore((s) => s.library);
+  const assets = useCircuitStore((s) => s.assets);
   const simulationRunning = useCircuitStore((s) => s.simulationRunning);
   const simulationPaused = useCircuitStore((s) => s.simulationPaused);
-  const simulationResult = useCircuitStore((s) => s.simulationResult);
+  const speed = useCircuitStore((s) => s.simulationSpeed);
+  const panel = useCircuitStore((s) => s.instrument);
+  const probes = useCircuitStore((s) => s.probes);
+  const timeDiv = useCircuitStore((s) => s.timeDivMs);
   const simResetNonce = useCircuitStore((s) => s.simResetNonce);
   const debug = useCircuitStore((s) => s.simulationDebug);
   const breakpoints = debug?.breakpoints;
   const ideTarget = useCircuitStore((s) => s.arduinoIdeInstanceId);
 
-  const applyArduinoSnapshots = useCircuitStore((s) => s.applyArduinoSnapshots);
+  const applySimulationFrame = useCircuitStore((s) => s.applySimulationFrame);
   const appendSerialOutput = useCircuitStore((s) => s.appendSerialOutput);
   const setStatus = useCircuitStore((s) => s.setStatus);
 
   const clientRef = useRef<AvrWorkerClient | null>(null);
   const loadedFirmwareRef = useRef<Map<string, string>>(new Map());
-  const lastInputsRef = useRef<Map<string, string>>(new Map());
+  const version = useRef(0);
   const active = simulationRunning || simulationPaused;
+
+  // Release even outside the canvas, on another view or after losing focus.
+  useEffect(() => {
+    const release = useCircuitStore.getState().releaseButton;
+    const pointer = (e: PointerEvent) => release(e.pointerId);
+    const key = (e: KeyboardEvent) => release(e.key);
+    const blur = () => release();
+    window.addEventListener('pointerup', pointer, true);
+    window.addEventListener('pointercancel', pointer, true);
+    window.addEventListener('keyup', key, true);
+    window.addEventListener('blur', blur);
+    return () => {
+      window.removeEventListener('pointerup', pointer, true);
+      window.removeEventListener('pointercancel', pointer, true);
+      window.removeEventListener('keyup', key, true);
+      window.removeEventListener('blur', blur);
+    };
+  }, []);
 
   useEffect(() => {
     if (!debug) return;
@@ -42,14 +81,13 @@ export function useAvrSimulation() {
   useEffect(() => {
     if (!active) return;
     const loadedFirmware = loadedFirmwareRef.current;
-    const lastInputs = lastInputsRef.current;
     function currentRun() {
       const state = useCircuitStore.getState();
       return state.simResetNonce === simResetNonce && (state.simulationRunning || state.simulationPaused);
     }
     const client = new AvrWorkerClient({
-      onState: (snapshots) => {
-        if (currentRun()) applyArduinoSnapshots(snapshots);
+      onState: (frame, revision) => {
+        if (currentRun() && revision === version.current) applySimulationFrame(frame);
       },
       onSerial: (instanceId, text) => {
         if (currentRun()) appendSerialOutput(instanceId, text);
@@ -59,8 +97,8 @@ export function useAvrSimulation() {
       },
       onError: (message) => {
         if (!currentRun()) return;
-        if (useCircuitStore.getState().simulationDebug) useCircuitStore.getState().stopSimulation();
-        setStatus({ type: 'error', text: `Arduino simulation error: ${message}` });
+        useCircuitStore.getState().stopSimulation();
+        setStatus({ type: 'error', text: `Simulation error: ${message}` });
       },
     });
     clientRef.current = client;
@@ -69,9 +107,8 @@ export function useAvrSimulation() {
       client.terminate();
       clientRef.current = null;
       loadedFirmware.clear();
-      lastInputs.clear();
     };
-  }, [active, simResetNonce, applyArduinoSnapshots, appendSerialOutput, setStatus]);
+  }, [active, simResetNonce, applySimulationFrame, appendSerialOutput, setStatus]);
 
   // Sync loaded .hex firmware per Arduino Uno instance
   useEffect(() => {
@@ -96,12 +133,10 @@ export function useAvrSimulation() {
       if (!currentFirmware.has(prevId)) {
         client.send({ type: 'unload', instanceId: prevId });
         loadedFirmwareRef.current.delete(prevId);
-        lastInputsRef.current.delete(prevId);
       }
     }
 
     // Load new or changed firmware
-    const digitalInputs = useCircuitStore.getState().simulationResult?.arduinoDigitalInputs;
     for (const [instId, hex] of currentFirmware.entries()) {
       if (loadedFirmwareRef.current.get(instId) !== hex) {
         client.send({
@@ -109,12 +144,27 @@ export function useAvrSimulation() {
           instanceId: instId,
           hex,
           debug: debug?.instanceId === instId ? debug.info : undefined,
-          inputs: digitalInputs?.[instId],
         });
         loadedFirmwareRef.current.set(instId, hex);
       }
     }
   }, [active, simResetNonce, circuit.instances, library, debug]);
+
+  useEffect(() => {
+    if (!active) return;
+    const inputs = panel && panel !== 'meter' ? channels(panel).map((id) => probeKey(probes[id])) : [];
+    const request = inputs.some(Boolean) ? { inputs, com: probeKey(probes.COM), intervalMs: intervalFor(timeDiv) } : undefined;
+    clientRef.current?.send({ type: 'trace', version: ++version.current, request });
+  }, [active, simResetNonce, panel, probes, timeDiv]);
+
+  useEffect(() => {
+    if (!active) return;
+    clientRef.current?.configure(circuit, library, assets, ++version.current);
+  }, [active, simResetNonce, circuit, library, assets]);
+
+  useEffect(() => {
+    clientRef.current?.send({ type: 'speed', speed });
+  }, [active, simResetNonce, speed]);
 
   useEffect(() => {
     if (breakpoints) clientRef.current?.send({ type: 'breakpoints', points: breakpoints });
@@ -124,21 +174,6 @@ export function useAvrSimulation() {
   useEffect(() => {
     clientRef.current?.send(simulationRunning ? { type: 'run', step: debug?.step } : { type: 'pause' });
   }, [simulationRunning, simResetNonce, debug?.step]);
-
-  // Feed DC-solved external digital inputs (e.g. switches) back into AVR GPIO ports
-  useEffect(() => {
-    const client = clientRef.current;
-    if (!client || !simulationResult) return;
-
-    for (const [instId, inputs] of Object.entries(simulationResult.arduinoDigitalInputs)) {
-      if (!loadedFirmwareRef.current.has(instId)) continue;
-      const serialized = JSON.stringify(inputs);
-      if (lastInputsRef.current.get(instId) !== serialized) {
-        lastInputsRef.current.set(instId, serialized);
-        client.send({ type: 'setInputs', instanceId: instId, inputs });
-      }
-    }
-  }, [simulationResult]);
 
   const sendSerialText = useCallback((instanceId: string, text: string) => {
     const client = clientRef.current;

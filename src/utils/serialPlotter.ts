@@ -15,19 +15,27 @@ export function parsePlotterLine(rawLine: string): PlotterSample | null {
   const trimmed = rawLine.trim();
   if (!trimmed) return null;
 
-  const tokens = trimmed.split(/[\s,;]+/).filter(Boolean);
+  const values: Record<string, number> = Object.create(null);
+  if (trimmed.startsWith('{')) {
+    try {
+      for (const [key, value] of Object.entries(JSON.parse(trimmed))) {
+        if (key && typeof value === 'number' && Number.isFinite(value)) values[key] = value;
+      }
+    } catch { return null; }
+    return Object.keys(values).length ? { values } : null;
+  }
+  const tokens = trimmed.replace(/([:=])\s+/g, '$1').split(/[\s,;]+/).filter(Boolean);
   if (tokens.length === 0) return null;
 
-  const values: Record<string, number> = Object.create(null);
   let channelIdx = 1;
   let found = 0;
 
   for (const tok of tokens) {
-    const colonIdx = tok.indexOf(':');
+    const colonIdx = tok.search(/[:=]/);
     if (colonIdx > 0 && colonIdx < tok.length - 1) {
       const label = tok.slice(0, colonIdx).trim();
       const numStr = tok.slice(colonIdx + 1).trim();
-      const num = Number(numStr);
+      const num = numStr === 'HIGH' ? 1 : numStr === 'LOW' ? 0 : Number(numStr);
       if (label && Number.isFinite(num)) {
         values[label] = num;
         found += 1;

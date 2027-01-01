@@ -1,4 +1,5 @@
 import type { SketchFile } from '../../shared/arduinoSketch.mjs';
+import type { Footprint, PcbLayout } from '../pcb/model';
 
 export type PinType =
   | 'power'
@@ -22,8 +23,23 @@ export type ComponentCategory =
 export type BuiltinComponentType =
   | 'breadboard'
   | 'arduino-uno'
+  | 'esp32'
+  | 'servo'
+  | 'relay'
+  | 'motor-driver'
+  | 'display'
+  | 'button'
+  | 'potentiometer'
+  | 'temperature-sensor'
+  | 'light-sensor'
+  | 'distance-sensor'
   | 'led'
   | 'resistor'
+  | 'capacitor'
+  | 'diode'
+  | 'transistor'
+  | 'signal-generator'
+  | 'bench-supply'
   | 'dc-motor'
   | 'battery'
   | 'switch';
@@ -45,6 +61,7 @@ export interface PinDefinition {
   id: string;
   name: string;
   type: PinType;
+  description?: string;
   /** Physical layout (mm from component center). Schematic pads are projected by pin ID. */
   position2D: Vec2;
   /** Local position in 3D view (mm from component origin; x=right, y=up, z=depth) */
@@ -77,6 +94,20 @@ export interface Symbol2DDefinition {
   svgContent?: string;
 }
 
+/** The GLB owns the hinge origins, rest transforms and parent/child hierarchy. */
+export interface ServoRig {
+  powerPin: string;
+  groundPin: string;
+  joints: {
+    node: string;
+    /** Signal pin on this component, resolved through the circuit's wiring. */
+    servoPin: string;
+    axis: Vec3;
+    minDeg: number;
+    maxDeg: number;
+  }[];
+}
+
 export interface Model3DDefinition {
   kind: 'builtin' | 'mesh';
   builtinType?: BuiltinComponentType;
@@ -87,6 +118,7 @@ export interface Model3DDefinition {
   companionFiles?: Record<string, string>;
   /** Reference into runtime AssetStore */
   assetId?: string;
+  servoRig?: ServoRig;
   /** Uniform scale multiplier applied to the raw mesh */
   scale: number;
   /** Euler orientation correction in degrees */
@@ -101,11 +133,15 @@ export interface ComponentDefinition {
   name: string;
   category: ComponentCategory;
   description?: string;
+  manufacturer?: string;
+  partNumber?: string;
+  datasheetUrl?: string;
   dimensions: ComponentDimensions;
   electricalLimits: ElectricalLimits;
   pins: PinDefinition[];
   symbol2D: Symbol2DDefinition;
   model3D: Model3DDefinition;
+  footprint?: Footprint;
   isBuiltin?: boolean;
 }
 
@@ -120,6 +156,7 @@ export interface AssetBinary {
 
 export interface AutosaveSnapshot {
   schemaVersion: '1.0.0';
+  projectId?: string;
   projectName: string;
   createdAt: string;
   savedAt: string;
@@ -128,11 +165,44 @@ export interface AutosaveSnapshot {
   assets: AssetBinary[];
 }
 
+/** Per-instance opt-in. Poses, forces and stall timers belong to the run. */
+export interface PhysicsSettings {
+  enabled: boolean;
+  gravity?: boolean;
+  friction?: number;
+  torqueMNm?: number;
+  loadMNm?: number;
+  payloadG?: number;
+  testStop?: boolean;
+  stringEnabled?: boolean;
+  stringLengthMm?: number;
+}
+
 export interface ComponentInstanceProperties {
+  physics?: PhysicsSettings;
   /** Override voltage in volts (for battery) */
   voltageV?: number;
-  /** Override resistance in ohms (for resistor) */
+  /** Resistance in ohms (end to end for a potentiometer). */
   resistanceOhm?: number;
+  wiperPercent?: number;
+  temperatureC?: number;
+  illuminanceLux?: number;
+  distanceCm?: number;
+  /** Capacitance in microfarads. Charge belongs to the current run only. */
+  capacitanceUf?: number;
+  forwardVoltageV?: number;
+  /** Optional integrated series resistor on a pre-resistored LED. */
+  seriesResistanceOhm?: number;
+  polarity?: 'npn' | 'pnp';
+  gain?: number;
+  outputEnabled?: boolean;
+  setVoltageV?: number;
+  currentLimitMa?: number;
+  waveform?: 'sine' | 'square' | 'triangle';
+  frequencyHz?: number;
+  amplitudeV?: number;
+  offsetV?: number;
+  dutyPercent?: number;
   /** Switch state: true = closed (conducting), false = open */
   closed?: boolean;
   /** Loaded Intel HEX firmware content (for Arduino Uno) */
@@ -153,6 +223,7 @@ export interface ComponentInstance {
   id: string;
   componentId: string;
   label: string;
+  groupId?: string;
   /** World coordinates in mm: x, y are ground-plane coordinates; z is elevation */
   position: Vec3;
   /** Clockwise rotation in 2D degrees (= -rotation around 3D Y axis) */
@@ -190,18 +261,35 @@ export interface SignalBus {
   width: number;
 }
 
+export interface BomPricing {
+  currency: string;
+  /** Integer ten-thousandths of a currency unit. Missing prices differ from free items. */
+  prices: { componentId: string; value: string; footprint: string; units: number }[];
+}
+
 export interface CircuitData {
   instances: ComponentInstance[];
   wires: Wire[];
+  pcb?: PcbLayout;
+  bom?: BomPricing;
   netLabels?: NetLabel[];
   buses?: SignalBus[];
   /** Monotonic counter for stable wire numbering across deletes & undo/redo */
   nextWireNumber?: number;
 }
 
+/** A self-contained selection, with the definitions and binary models needed to reuse it. */
+export interface CircuitFragment {
+  circuit: CircuitData;
+  components: ComponentDefinition[];
+  assets: AssetBinary[];
+}
+
 export interface ProjectManifest {
   format: 'circuit-studio-project';
   schemaVersion: '1.0.0';
+  /** Local history follows the document across renames and Save As. */
+  projectId?: string;
   name: string;
   createdAt: string;
   updatedAt: string;
@@ -211,5 +299,5 @@ export interface ProjectManifest {
 }
 
 export type EditorTool = 'select' | 'wire';
-export type ViewMode = 'split' | '2d' | '3d';
+export type ViewMode = 'split' | '2d' | '3d' | 'pcb';
 export type DrawingMode = 'breadboard' | 'schematic';

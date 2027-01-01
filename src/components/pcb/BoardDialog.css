@@ -1,0 +1,28 @@
+.board-dialog { padding: 0; color: var(--text-primary); border-color: var(--border-strong); border-radius: 7px; }
+.board-dialog::backdrop { background: rgb(0 0 0 / 52%); }
+.board-dialog .modal-body { padding: 14px 16px 16px; gap: 12px; }
+.board-dialog p, .board-dialog ul { margin: 0; line-height: 1.55; color: var(--text-secondary); overflow-wrap: anywhere; }
+.board-dialog ul { padding-left: 18px; }
+.board-dialog .board-notice { background: var(--warn-bg); color: var(--warn-text); border: 1px solid var(--warn-border); padding: 9px; border-radius: 4px; }
+.board-dialog [role='alert'] { color: var(--danger-text); }
+.board-dialog code { user-select: text; }
+.board-dialog .board-options { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.board-dialog .board-options .btn { height: 30px; }
+.board-dialog :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.board-dialog .board-options.end { justify-content: flex-end; }
+.board-dialog .board-facts { display: flex; align-items: center; gap: 12px; overflow-wrap: anywhere; line-height: 1.6; }
+.board-dialog .board-facts svg { background: #121b22; border-radius: 5px; width: 96px; height: 70px; flex-shrink: 0; }
+.board-dialog .board-notice ul { color: inherit; margin-top: 5px; }
+.board-dialog .board-format, .board-dialog .board-plot { display: grid; gap: 8px; min-width: 0; }
+.board-dialog .board-format select { width: 100%; height: 32px; font-size: 12px; }
+.board-dialog .board-plot { margin: 0; padding: 11px; border: var(--pcb-line); border-radius: 5px; }
+.board-dialog .board-plot label { display: flex; gap: 7px; align-items: center; cursor: pointer; }
+.board-dialog .board-plot input[type='checkbox'] { height: 15px; width: 15px; flex-shrink: 0; margin: 0; cursor: pointer; }
+.board-dialog .board-options.board-notice { justify-content: space-between; }
+.board-dialog .board-model { flex: none; height: clamp(175px, 32vh, 330px); display: grid; place-items: center; }
+.board-dialog .board-model .board-turn { right: auto; left: 9px; }
+.board-dialog .board-model canvas { cursor: grab; }
+.board-dialog .board-model canvas:active { cursor: grabbing; }
+.board-dialog .board-assembly { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+.board-dialog .board-assembly input { height: 15px; width: 15px; margin: 0; cursor: pointer; }
+.board-dialog .board-size { margin-right: auto; color: var(--text-secondary); overflow-wrap: anywhere; }

@@ -58,6 +58,11 @@ export function samePinRef(a: PinRef, b: PinRef): boolean {
   return a.instanceId === b.instanceId && a.pinId === b.pinId;
 }
 
+export function hasPartConnections(circuit: CircuitData, instanceId: string): boolean {
+  return circuit.wires.some((w) => w.from.instanceId === instanceId || w.to.instanceId === instanceId)
+    || !!circuit.netLabels?.some(({ target }) => 'instanceId' in target && target.instanceId === instanceId);
+}
+
 export function isSameWireConnection(
   aFrom: PinRef,
   aTo: PinRef,

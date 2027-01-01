@@ -1,0 +1,151 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import { exportProjectToCsp, importProjectFromCsp } from '../../formats/csp';
+import { buildNetlist } from '../../simulation/netlist';
+import { getInstanceObstacle } from '../../utils/wireRouting';
+import { useCircuitStore } from '../useCircuitStore';
+
+const state = useCircuitStore.getState;
+const get = (id: string) => state().circuit.instances.find((p) => p.id === id)!;
+const add = (type: string, x: number, y: number) => state().addInstance(`builtin-${type}`, { x, y })!.id;
+const pin = (instanceId: string, pinId: string) => ({ instanceId, pinId });
+
+describe('Circuit selection and layout', () => {
+  beforeEach(() => {
+    state().restoreBuiltinLibrary();
+    state().newProject();
+    state().setDrawingMode('breadboard');
+  });
+
+  it('drags multiple parts in one history entry, persists a group and treats it as a unit', async () => {
+    const a = add('resistor', 0, 0);
+    const b = add('led', 30, 10);
+    const c = add('battery', 100, 20);
+    state().selectInstance(a);
+    state().selectInstance(b, true);
+    state().beginTransaction();
+    state().moveInstance(b, { x: 40, y: 15 }, true, false);
+    state().moveInstance(b, { x: 45, y: 25 }, true, false);
+    state().commitTransaction();
+    expect(get(a).position).toMatchObject({ x: 15, y: 15 });
+    expect(get(c).position.x).toBe(100);
+    state().undo();
+    expect(get(a).position.x).toBe(0);
+    expect(get(b).position.y).toBe(10);
+    state().groupSelection();
+    const saved = await importProjectFromCsp(await exportProjectToCsp(state()));
+    state().loadProject({ ...saved, projectName: 'Group', createdAt: saved.manifest.createdAt });
+    state().selectInstance(a);
+    expect(new Set(state().selectedInstanceIds)).toEqual(new Set([a, b]));
+    state().selectInstance(c, true);
+    state().arrangeSelection('top');
+    expect(get(b).position.y - get(a).position.y).toBe(10);
+    state().selectInstance(b, true);
+    expect(state().selectedInstanceIds).toEqual([c]);
+    state().selectInstance(a);
+    state().rotateSelection(90);
+    expect(get(b).position.y - get(a).position.y).toBeCloseTo(30);
+    expect(get(b).position.x - get(a).position.x).toBeCloseTo(-10);
+    state().groupSelection(true);
+    state().selectInstance(a);
+    expect(state().selectedInstanceIds).toEqual([a]);
+  });
+
+  it('keeps a pin or board as the inspector target without breaking group edits', () => {
+    const uno = add('arduino-uno', 0, 0);
+    const led = add('led', 60, 0);
+    state().selectAll();
+    state().groupSelection();
+    const cathode = pin(led, 'cathode');
+    state().inspectNet(cathode);
+    expect(state()).toMatchObject({ selectedInstanceId: led, netEditorPin: cathode });
+    state().setNetLabel(cathode, 'RET');
+    state().moveInstance(led, { y: 15 });
+    expect(get(uno).position.y).toBe(15);
+    state().swapPartWireDirection(led);
+    expect(state().circuit.netLabels).toEqual([{ target: pin(led, 'anode'), name: 'RET' }]);
+    state().rotateSelection(90);
+    expect(get(led).position.y - get(uno).position.y).toBeCloseTo(60);
+    state().openArduinoIde(uno);
+    expect(state().selectedInstanceId).toBe(uno);
+    state().closeArduinoIde();
+    state().deleteSelection();
+    expect(state().circuit.instances).toHaveLength(0);
+    state().undo();
+    expect(get(uno).groupId).toBe(get(led).groupId);
+  });
+
+  it('uses rotated part boundaries to align, and evenly spaces centers on each axis', () => {
+    const a = add('resistor', -50, 0);
+    const b = add('led', 15, 60);
+    const c = add('battery', 50, 80);
+    state().rotateInstance(a, 90);
+    state().selectAll();
+    state().arrangeSelection('distribute-x');
+    state().arrangeSelection('distribute-y');
+    expect(get(b).position).toEqual({ x: 0, y: 40, z: 0 });
+    state().arrangeSelection('left');
+    const left = (id: string) => getInstanceObstacle(get(id), state().library[get(id).componentId], 0).minX;
+    expect(left(b)).toBeCloseTo(left(a));
+    expect(left(c)).toBeCloseTo(left(a));
+    state().undo();
+    expect(get(c).position.x).toBe(50);
+    state().redo();
+    expect(left(c)).toBeCloseTo(left(a));
+  });
+
+  it('copies just internal wiring, remaps nested properties and names, and keeps pasted groups independent', () => {
+    const a = add('arduino-uno', -50, 0);
+    const b = add('led', 20, 0);
+    const c = add('resistor', 60, 0);
+    state().updateArduinoSketch(a, { sketchFiles: [{ name: 'test.h', text: '// persisted' }] });
+    const internal = state().addWire(pin(a, 'd13'), pin(b, 'anode'))!;
+    state().addWire(pin(b, 'cathode'), pin(c, 'p1'));
+    state().updateBus(null, { name: 'D', width: 4 });
+    state().setNetLabel({ wireId: internal.id }, 'D[2]');
+    state().setNetLabel(pin(b, 'cathode'), 'GND');
+    state().setNetLabel(pin(a, 'gnd1'), 'GND');
+    state().selectItems([a, b]);
+    state().groupSelection();
+    state().copySelection();
+    const before = state().circuit;
+    state().pasteSelection();
+    const [u, led] = state().selectedInstanceIds;
+    expect(get(led).groupId).toBeTruthy();
+    expect(get(led).groupId).toBe(get(u).groupId);
+    expect(get(u).groupId).not.toBe(get(a).groupId);
+    expect(get(u).properties?.sketchFiles).toEqual(get(a).properties?.sketchFiles);
+    expect(get(u).properties?.sketchFiles).not.toBe(get(a).properties?.sketchFiles);
+    const { circuit, library } = state();
+    expect(circuit.wires.map((w) => w.label)).toEqual(['W1', 'W2', 'W3']);
+    expect(circuit.wires[2]).toMatchObject({ from: pin(u, 'd13'), to: pin(led, 'anode') });
+    expect(circuit.netLabels).toContainEqual({ name: 'D_2[2]', target: { wireId: circuit.wires[2].id } });
+    const { root } = buildNetlist(circuit, library);
+    expect(root(pin(u, 'gnd2'))).toEqual(root(pin(led, 'cathode')));
+    expect(root(pin(u, 'gnd2'))).not.toEqual(root(pin(a, 'gnd2')));
+    state().undo();
+    expect(state().circuit).toEqual(before);
+    expect(state().selectedInstanceIds).toEqual([]);
+    state().redo();
+    expect(state().circuit).toEqual(circuit);
+  });
+
+  it('deletes mixed selections, incident wires and their labels atomically, preserving the wire counter', () => {
+    state().loadStarterDemo();
+    const { instances: [uno, led], wires: [first, second] } = state().circuit;
+    state().setNetLabel({ wireId: second.id }, 'RTN');
+    state().selectInstance(led.id);
+    state().selectWire(first.id, true);
+    state().deleteSelection();
+    expect(state().circuit).toMatchObject({ instances: [uno], wires: [], netLabels: [], nextWireNumber: 3 });
+    state().undo();
+    expect(state().circuit.wires).toHaveLength(2);
+    expect(state().circuit.netLabels).toHaveLength(1);
+    state().selectWire(first.id);
+    state().copySelection();
+    state().newProject();
+    state().clearLibrary();
+    state().pasteSelection();
+    expect(state().circuit.instances).toHaveLength(2);
+    expect(state().library[uno.componentId].pins.length).toBeGreaterThan(0);
+  });
+});

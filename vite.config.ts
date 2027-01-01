@@ -5,4 +5,5 @@ import { defineConfig } from 'vite';
 export default defineConfig({
   base: './',
   plugins: [react()],
+  worker: { format: 'es' }, // lazy mechanical solver and embedded Rapier WASM
 });

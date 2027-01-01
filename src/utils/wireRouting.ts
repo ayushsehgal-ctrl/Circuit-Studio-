@@ -132,6 +132,15 @@ function pointInsideBox(x: number, y: number, box: ObstacleBox): boolean {
   return x > box.minX && x < box.maxX && y > box.minY && y < box.maxY;
 }
 
+/** When a lane turns back along the pin stub, meet it at the turn instead
+ * of snapping onto a neighboring jumper and immediately doubling back. */
+function retracesStub(pin: Vec2, exit: Vec2, next: Vec2): boolean {
+  if (Math.abs(exit.y - pin.y) >= Math.abs(exit.x - pin.x)) {
+    return next.x === exit.x && (next.y - exit.y) * (next.y - pin.y) < 0;
+  }
+  return next.y === exit.y && (next.x - exit.x) * (next.x - pin.x) < 0;
+}
+
 function edgeKey(ax: number, ay: number, bx: number, by: number): string {
   if (ax < bx || (ax === bx && ay < by)) {
     return `${ax},${ay}-${bx},${by}`;
@@ -421,7 +430,9 @@ export function routeCircuitWires(
         const crossingPenalty = nodeUse > 0 && edgeUse === 0 ? nodeUse * 2.2 : 0;
 
         const stepCost = 1 + turnPenalty + overlapPenalty + crossingPenalty;
-        const tentativeG = curr.g + stepCost;
+        // Keep heap costs at gScore's precision. Otherwise a rounded-down
+        // turn cost can discard a valid path as stale and stack jumper wires.
+        const tentativeG = Math.fround(curr.g + stepCost);
         const nState = nIdx * 3 + nDir;
 
         if (tentativeG < gScore[nState]) {
@@ -473,6 +484,9 @@ export function routeCircuitWires(
         exit2
       );
     }
+
+    while (routedGridPts.length > 1 && retracesStub(p1, exit1, routedGridPts[1])) routedGridPts.shift();
+    while (routedGridPts.length > 1 && retracesStub(p2, exit2, routedGridPts.at(-2)!)) routedGridPts.pop();
 
     // Build exact pin-to-pin orthogonal path:
     // p1 -> orthogonal elbow into routedGridPts[0] -> ... -> routedGridPts[last] -> orthogonal elbow into p2

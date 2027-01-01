@@ -1,0 +1,13 @@
+M48
+;Circuit Studio - metric, absolute, decimal
+;TYPE=NON_PLATED
+; #@! TF.FileFunction,NonPlated,1,2,NPTH
+METRIC
+G90
+T01C2.400000
+%
+G05
+T01
+X4.000000Y18.000000
+X31.300000Y4.000000G85X32.700000Y4.000000
+M30

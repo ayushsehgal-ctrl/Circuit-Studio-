@@ -1,0 +1,27 @@
+.bom-tools, .bom-totals { padding: 14px 16px; color: var(--text-secondary); }
+.bom-tools input { width: min(280px, 100%); margin-right: auto; }
+.bom-tools label select { margin-left: 5px; }
+.bom-scroll { overflow: auto; min-height: 120px; max-height: 56vh; border-block: 1px solid var(--border-default); }
+.bom-scroll table { width: 100%; table-layout: fixed; min-width: 735px; border-spacing: 0; text-align: left; }
+.bom-scroll th, .bom-scroll td { padding: 10px 12px; border-bottom: 1px solid var(--border-subtle); overflow-wrap: anywhere; }
+.bom-scroll th { font-size: 11px; background: var(--bg-surface-3); position: sticky; top: 0; }
+.bom-scroll th:first-child { width: 28%; }
+.bom-scroll th:nth-child(2) { width: 22%; }
+.bom-scroll th:nth-child(4) { width: 52px; }
+.bom-scroll th:nth-child(5), .bom-scroll th:nth-child(6) { width: 130px; }
+.bom-scroll td:nth-child(n+4), .bom-scroll th:nth-child(n+4), .bom-scroll td input { text-align: right; font-variant-numeric: tabular-nums; }
+.bom-scroll td input { width: 100%; }
+.bom-scroll td:nth-child(2), .bom-scroll td:nth-child(3) { color: var(--text-secondary); }
+.bom-scroll tr:hover td { background: var(--bg-surface-2); }
+.bom-scroll td input[aria-invalid=true] { border-color: var(--danger-text); }
+.bom-value { display: inline-block; color: var(--net-color); margin-left: 8px; }
+.bom-totals .unpriced { color: var(--warn-text); }
+.bom-totals strong { color: var(--text-primary); margin-left: auto; }
+.bom-totals output { font-size: 16px; margin-left: 10px; font-variant-numeric: tabular-nums; }
+@media (max-width: 900px) {
+  .bom-scroll table { min-width: 640px; }
+  .bom-scroll th, .bom-scroll td { padding-inline: 7px; }
+  .bom-scroll th:first-child { width: 26%; }
+  .bom-scroll th:nth-child(2) { width: 19%; }
+  .bom-scroll th:nth-child(5), .bom-scroll th:nth-child(6) { width: 112px; }
+}

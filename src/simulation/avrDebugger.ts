@@ -11,9 +11,18 @@ interface AvrSite extends SourceLine {
   end: number;
 }
 
+interface Scalar {
+  name: string;
+  size: number;
+  format?: 'signed' | 'unsigned' | 'float' | 'bool';
+}
+
 export interface AvrDebugInfo {
   sites: AvrSite[];
-  globals: Array<{ name: string; address: number; size: number }>;
+  globals: Array<Scalar & { address: number }>;
+  locals?: Array<Scalar & { fn: string; id: number;
+    ranges: Array<{ start: number; end: number; base: 'register' | 'sp' | 'y'; offset: number }>;
+  }>;
 }
 
 export type DebugStep = 'continue' | 'step' | 'over' | 'out' | 'instruction';
@@ -27,6 +36,23 @@ export interface AvrPause {
   cycles: number;
   registers: number[];
   globals: Array<{ name: string; value: number; size: number }>;
+  variables: WatchVariable[];
+}
+
+export interface WatchVariable {
+  key: string;
+  name: string;
+  scope: string;
+  value?: string;
+}
+
+function scalarValue(data: DataView, address: number, { size, format }: Scalar) {
+  if (format === 'float') return String(data.getFloat32(address, true));
+  if (format === 'bool') return data.getUint8(address) ? 'true' : 'false';
+  let value = 0;
+  for (let i = size - 1; i >= 0; i--) value = value * 256 + data.getUint8(address + i);
+  if (format === 'signed' && value >= 2 ** (8 * size - 1)) value -= 2 ** (8 * size);
+  return String(value);
 }
 
 export function sameLine(a: SourceLine, b: SourceLine) {
@@ -98,14 +124,27 @@ export class AvrDebugger {
   snapshot(reason: AvrPause['reason'] = 'pause'): AvrPause {
     this.entry = false;
     const { cpu } = this.runner;
-    const globals = this.info.globals.map(({ name, address, size }) => {
-      let value = 0;
-      for (let i = size - 1; i >= 0; i--) value = value * 256 + cpu.data[address + i];
-      return { name, value, size };
+    const data = new DataView(cpu.data.buffer, cpu.data.byteOffset, cpu.data.byteLength);
+    const pc = cpu.pc * 2;
+    const variables: WatchVariable[] = [];
+    for (const local of this.info.locals ?? []) {
+      const loc = local.ranges.find((r) => r.start <= pc && pc < r.end);
+      if (!loc) continue;
+      const base = loc.base === 'register' ? 0 : loc.base === 'sp' ? cpu.SP : data.getUint16(28, true);
+      const address = base + loc.offset;
+      if (address < (loc.base === 'register' ? 0 : 0x100) || address + local.size > data.byteLength) continue;
+      variables.push({ key: `local:${local.id}`, name: local.name, scope: local.fn,
+        value: scalarValue(data, address, local) });
+    }
+    const globals = this.info.globals.map((global) => {
+      const { name, address, size } = global;
+      variables.push({ key: `global:${address}`, name, scope: global.format ? 'global' : 'raw unsigned',
+        value: scalarValue(data, address, global) });
+      return { name, value: Number(scalarValue(data, address, { name, size })), size };
     });
     return {
-      reason, location: this.byPC[cpu.pc], pc: cpu.pc * 2, sp: cpu.SP, sreg: cpu.SREG,
-      cycles: cpu.cycles, registers: Array.from(cpu.data.subarray(0, 32)), globals,
+      reason, location: this.byPC[cpu.pc], pc, sp: cpu.SP, sreg: cpu.SREG,
+      cycles: cpu.cycles, registers: Array.from(cpu.data.subarray(0, 32)), globals, variables,
     };
   }
 }

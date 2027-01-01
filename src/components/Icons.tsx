@@ -29,6 +29,45 @@ export function BoltIcon(props: IconProps) {
   );
 }
 
+export function WaveIcon(props: IconProps) {
+  return <Icon {...props}><path d="M1 12H5L8 4L13 20L16 8L19 12H23" /></Icon>;
+}
+
+export function BookIcon(props: IconProps) {
+  return <Icon {...props}><path d="M12 6C9 4 6 4 2 4.5V19c4-.5 7-.5 10 1 3-1.5 6-1.5 10-1V4.5C18 4 15 4 12 6Zm0 0v14" /></Icon>;
+}
+
+export function BoardIcon(props: IconProps) {
+  return <Icon {...props}><rect x="3" y="3" width="18" height="18" rx="2" />
+    <path d="M3 9h6l3 3h5M9 21v-4l2-2M15 3v4" /><circle cx="17" cy="12" r="1.5" /></Icon>;
+}
+
+export function TraceIcon(props: IconProps) {
+  return <Icon {...props}><circle cx="5" cy="18" r="2.3" /><circle cx="19" cy="6" r="2.3" />
+    <path d="M5 15.7v-4L10.7 6H16" /></Icon>;
+}
+
+export function PointerIcon(props: IconProps) {
+  return <Icon {...props}><path d="m4 3 16 9-8 1-3 7z" /></Icon>;
+}
+
+export function FitIcon(props: IconProps) {
+  return <Icon {...props}><path d="M4 9V4h5m6 0h5v5m0 6v5h-5M9 20H4v-5" /><circle cx="12" cy="12" r="2" /></Icon>;
+}
+
+export function ExportIcon(props: IconProps) {
+  return <Icon {...props}><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5" /></Icon>;
+}
+
+export function HistoryIcon(props: IconProps) {
+  return <Icon {...props}><path d="M3 11a9 9 0 1 1 2 7M3 4v7h7M12 7v5l3 2" /></Icon>;
+}
+
+export function MaterialsIcon(props: IconProps) {
+  return <Icon {...props}><rect x="3" y="4" width="18" height="16" rx="2" />
+    <path d="M3 9h18M3 14.5h18M9 9v11" /></Icon>;
+}
+
 export function FilePlusIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -148,6 +187,24 @@ export function RotateIcon(props: IconProps) {
   );
 }
 
+export function CopyIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <rect x="8" y="8" width="13" height="13" rx="2" />
+      <path d="M15 5V4a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h1" />
+    </Icon>
+  );
+}
+
+export function PasteIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <rect x="8" y="2" width="8" height="5" rx="1" />
+      <path d="M8 4H5a1 1 0 0 0-1 1v15a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V5a1 1 0 0 0-1-1h-3M8 12h8M8 16h5" />
+    </Icon>
+  );
+}
+
 export function TrashIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -248,6 +305,20 @@ export function SlidersIcon(props: IconProps) {
     <Icon {...props}>
       <path d="M3 6h3m4 0h11M3 12h11m4 0h3M3 18h5m4 0h9" />
       <circle cx="8" cy="6" r="2" /><circle cx="16" cy="12" r="2" /><circle cx="10" cy="18" r="2" />
+    </Icon>
+  );
+}
+
+export function SearchIcon(props: IconProps) {
+  return <Icon {...props}><circle cx="10.5" cy="10.5" r="7" /><path d="m16 16 5 5" /></Icon>;
+}
+
+export function IssueMarker(props: IconProps) {
+  const d = 'M5 12a7 7 0 1 0 14 0a7 7 0 1 0 -14 0M12 1v4m0 14v4M1 12h4m14 0h4';
+  return (
+    <Icon pointerEvents="none" {...props}>
+      <path d={d} stroke="var(--bg-canvas)" strokeWidth={3.2} />
+      <path d={d} strokeWidth={1.6} />
     </Icon>
   );
 }

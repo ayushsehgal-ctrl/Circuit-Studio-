@@ -1,0 +1,34 @@
+.studio-dialog.version-dialog { width: 1140px; }
+.version-create { padding: 10px 16px; border-bottom: 1px solid var(--border-subtle); }
+.version-create input { flex: 1; }
+.version-content { height: min(65vh, 640px); min-height: 0; display: grid; grid-template-columns: 244px minmax(0, 1fr); overflow: auto; }
+.version-panel, .version-preview { display: flex; flex-direction: column; gap: 12px; min-height: 0; padding: 14px 16px; }
+.version-panel { border-right: 1px solid var(--border-default); }
+.version-preview { background: var(--bg-surface-2); }
+.version-preview .studio-heading { flex-wrap: wrap; }
+.version-preview select { max-width: 190px; }
+.version-list { display: flex; flex-direction: column; overflow: auto; flex: 1; gap: 4px; }
+.version-list button { display: flex; flex-direction: column; gap: 1px; padding: 8px 10px; text-align: left; border-radius: 4px; color: var(--text-secondary); font-size: 11px; background: transparent; border: 1px solid transparent; }
+.version-list button strong { font-size: 12px; font-weight: 600; color: var(--text-primary); margin: 2px 0; overflow-wrap: anywhere; }
+.version-list button:hover:not(:disabled) { background: var(--bg-surface-3); }
+.version-list button[aria-pressed=true] { background: var(--accent-soft); border-color: var(--accent); }
+.version-preview .empty-state, .version-empty { margin: auto; }
+.version-empty { text-align: center; max-width: 330px; color: var(--text-secondary); }
+.version-empty h3 { margin: 10px 0 6px; color: var(--text-primary); font-size: 14px; }
+.version-changes { min-height: 48px; max-height: 25%; padding: 10px 12px; border: 1px solid var(--border-default); background: var(--bg-surface); border-radius: 4px; overflow: auto; }
+.version-changes p { display: flex; align-items: baseline; color: var(--text-secondary); overflow-wrap: anywhere; }
+.version-changes p + p { margin-top: 5px; }
+.version-changes strong { flex: 0 0 76px; }
+.version-changes [data-change=added] { color: var(--ok-text); }
+.version-changes [data-change=removed] { color: var(--danger-text); }
+.version-changes [data-change=changed] { color: var(--warn-text); }
+.version-preview svg [data-change=added] { stroke: var(--ok-text); }
+.version-preview svg [data-change=removed] { stroke: var(--danger-text); }
+.version-preview svg [data-change=changed] { stroke: var(--warn-text); }
+@media (max-width: 785px), (max-height: 540px) {
+  .version-content { display: block; height: auto; }
+  .version-panel { border: 0; }
+  .version-list { flex-direction: row; }
+  .version-list button { flex: 0 0 180px; }
+  .version-preview { height: 510px; }
+}

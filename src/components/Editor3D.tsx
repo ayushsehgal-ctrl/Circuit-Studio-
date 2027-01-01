@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Canvas, useThree } from '@react-three/fiber';
+import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import type { ThreeEvent } from '@react-three/fiber';
-import { Grid, Html, Line, OrbitControls } from '@react-three/drei';
+import { Edges, Grid, Html, Line, OrbitControls } from '@react-three/drei';
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
 import * as THREE from 'three';
-import { useCircuitStore } from '../store/useCircuitStore';
+import { focusedIssue, useCircuitStore } from '../store/useCircuitStore';
 import type { ComponentInstance, PinDefinition, PinRef, PinType, Vec2, Vec3 } from '../types/circuit';
 import { contactStrip } from '../data/breadboard';
+import { locateIssue } from '../utils/drawing';
+import { markers } from '../simulation/probes';
+import { servoPose } from '../simulation/servo';
+import type { Motion } from '../simulation/mechanics/settings';
 import { findPin, getPinWorld3D } from '../utils/geometry';
 import { computePinCallouts, type PinCallout } from '../utils/pinLabels';
 import { getCircuitBounds2D, routeCircuitWires } from '../utils/wireRouting';
@@ -15,8 +19,9 @@ import {
   samePinRef,
   validateReconnectWireEnd,
 } from '../utils/wiringRules';
-import { BuiltinMesh3D, CustomMesh3D } from './BuiltinModels3D';
+import { BuiltinMesh3D, CustomMesh3D, PackageBody } from './BuiltinModels3D';
 import { PartContextMenu, type PartContextMenuState } from './PartContextMenu';
+import { IssueMarker } from './Icons';
 
 const DEG_TO_RAD = Math.PI / 180;
 const WIRE_SNAP_THRESHOLD_3D = 7.5; // mm planar/3D threshold
@@ -280,7 +285,7 @@ function Wire3D({
   energized: boolean;
   dimmed: boolean;
   onEntityPointerDown: () => void;
-  onSelect: () => void;
+  onSelect: (toggle: boolean) => void;
   onWireHoverChange: (hovered: boolean) => void;
   onStartWireDrag: (
     wireId: string,
@@ -384,7 +389,9 @@ function Wire3D({
           e.stopPropagation();
           if (e.button !== 0) return;
           onEntityPointerDown();
-          onSelect();
+          const toggle = e.shiftKey || e.ctrlKey || e.metaKey;
+          onSelect(toggle);
+          if (toggle) return;
           onStartWireDrag(
             wireId,
             e.point.clone(),
@@ -531,6 +538,40 @@ function BoardSockets({ pins, pending, onConnect }: {
   );
 }
 
+/** Attachments are in component-local millimetres, outside the scaled GLB.
+ * A bow makes slack visible even when the anchor is directly below the tip. */
+function TipString({ string }: { string: NonNullable<Motion['string']> }) {
+  const tip = new THREE.Vector3().copy(string.tip);
+  const anchor = new THREE.Vector3().copy(string.anchor);
+  const slack = string.slackMm;
+  const color = slack > 0 ? '#38bdf8' : '#ffad32';
+  const mid = anchor.clone().lerp(tip, 0.5);
+  const bow = Math.min(40, Math.sqrt(slack * (slack + 2 * anchor.distanceTo(tip))) * 0.7);
+  mid.x += bow;
+  mid.y = Math.max(anchor.y, mid.y - bow / 2);
+  const points = slack ? new THREE.QuadraticBezierCurve3(anchor, mid, tip).getPoints(16) : [anchor, tip];
+  return <group>
+    <Line points={points} color={color} lineWidth={2.6} raycast={() => null} />
+    <mesh position={[anchor.x, anchor.y + 0.6, anchor.z]} raycast={() => null}>
+      <cylinderGeometry args={[2.8, 3.5, 1.2, 24]} />
+      <meshStandardMaterial color="#64748b" />
+    </mesh>
+    <mesh position={tip} raycast={() => null}>
+      <sphereGeometry args={[1.65, 12, 8]} />
+      <meshBasicMaterial color={color} />
+    </mesh>
+  </group>;
+}
+
+function ContactStop({ stop }: { stop: NonNullable<Motion['stop']> }) {
+  const { center, size } = stop;
+  return <mesh position={[center.x, center.y, center.z]} raycast={() => null}>
+    <boxGeometry args={[size.x, size.y, size.z]} />
+    <meshBasicMaterial color="#f59e0b" transparent opacity={0.28} depthWrite={false} />
+    <Edges color="#f59e0b" lineWidth={1.5} raycast={() => null} />
+  </mesh>;
+}
+
 function Instance3D({
   instance,
   isLight,
@@ -546,14 +587,17 @@ function Instance3D({
 }) {
   const library = useCircuitStore((s) => s.library);
   const assets = useCircuitStore((s) => s.assets);
-  const selectedInstanceId = useCircuitStore((s) => s.selectedInstanceId);
+  const isSelected = useCircuitStore((s) => s.selectedInstanceIds.includes(instance.id));
   const pendingWireStart = useCircuitStore((s) => s.pendingWireStart);
+  const instrument = useCircuitStore((s) => s.instrument);
+  const probes = useCircuitStore((s) => s.probes);
   const simulationRunning = useCircuitStore((s) => s.simulationRunning);
   const simulationPaused = useCircuitStore((s) => s.simulationPaused);
   const simulationActive = simulationRunning || simulationPaused;
   const simulationResult = useCircuitStore((s) => s.simulationResult);
   const selectInstance = useCircuitStore((s) => s.selectInstance);
   const toggleSwitch = useCircuitStore((s) => s.toggleSwitch);
+  const holdButton = useCircuitStore((s) => s.holdButton);
   const handlePinClick = useCircuitStore((s) => s.handlePinClick);
 
   const [hoveredPinId, setHoveredPinId] = useState<string | null>(null);
@@ -567,7 +611,6 @@ function Instance3D({
   const callouts = useMemo(() => (def && !board ? computePinCallouts(def) : []), [def, board]);
   if (!def) return null;
 
-  const isSelected = selectedInstanceId === instance.id;
   const asset = def.model3D.assetId ? assets[def.model3D.assetId] : undefined;
   const sim = simulationActive ? simulationResult?.components[instance.id] : undefined;
   const isSwitch =
@@ -575,6 +618,8 @@ function Instance3D({
 
   const halfW = def.dimensions.width / 2 + 1.4;
   const halfD = def.dimensions.depth / 2 + 1.4;
+  const labelOnBench = def.model3D.servoRig || def.model3D.builtinType === 'display'
+    || (def.model3D.builtinType === 'servo' && instance.properties?.physics?.enabled);
   const outlinePts: Array<[number, number, number]> = [
     [-halfW, 0.25, -halfD],
     [halfW, 0.25, -halfD],
@@ -594,7 +639,15 @@ function Instance3D({
         e.stopPropagation();
         if (e.button !== 0) return;
         onEntityPointerDown();
-        selectInstance(instance.id);
+        if (e.shiftKey || e.ctrlKey || e.metaKey) {
+          selectInstance(instance.id, true);
+          return;
+        }
+        if (!isSelected) selectInstance(instance.id);
+        if (def.model3D.builtinType === 'button' && simulationActive) {
+          holdButton(instance.id, e.pointerId);
+          return;
+        }
         onStartDrag(instance.id, e.point.clone());
       }}
       onClick={(e: ThreeEvent<MouseEvent>) => {
@@ -604,7 +657,7 @@ function Instance3D({
         e.stopPropagation();
         e.nativeEvent.preventDefault();
         onEntityPointerDown();
-        selectInstance(instance.id);
+        if (!isSelected) selectInstance(instance.id);
         onOpenContextMenu({
           instanceId: instance.id,
           clientX: e.nativeEvent.clientX,
@@ -623,15 +676,20 @@ function Instance3D({
           type={def.model3D.builtinType}
           simResult={sim}
           switchClosed={instance.properties?.closed ?? false}
+          wiperPercent={instance.properties?.wiperPercent}
           resistanceOhm={
             instance.properties?.resistanceOhm ??
             def.electricalLimits.resistanceOhm ??
             220
           }
         />
+      ) : def.model3D.kind === 'builtin' ? (
+        <PackageBody dimensions={def.dimensions} />
       ) : (
-        <CustomMesh3D model3D={def.model3D} asset={asset} />
+        <CustomMesh3D model3D={def.model3D} asset={asset} servoJoints={servoPose(sim)} />
       )}
+      {sim?.motion?.stop && <ContactStop stop={sim.motion.stop} />}
+      {sim?.motion?.string && <TipString string={sim.motion.string} />}
 
       {/* Crisp CAD rectangular selection / limit outline on workbench plane */}
       {(isSelected || sim?.limitExceeded) && (
@@ -645,9 +703,9 @@ function Instance3D({
       {/* Floating component designator (+ live DC readout when simulating) */}
       <Html
         portal={labelPortal}
-        position={[0, def.dimensions.height + 3.2, board ? -27 : 0]}
+        position={labelOnBench ? [0, 1, halfD + 7] : [0, def.dimensions.height + 3.2, board ? -27 : 0]}
         center
-        distanceFactor={165}
+        distanceFactor={def.model3D.servoRig ? undefined : 165}
         style={{ pointerEvents: 'none' }}
       >
         <div
@@ -658,6 +716,17 @@ function Instance3D({
         </div>
       </Html>
 
+      {markers(instrument, probes, instance.id).map(({ id, pinId, color }, i) => {
+        const p = def.pins.find((pin) => pin.id === pinId)?.position3D;
+        if (!p) return null;
+        const end: [number, number, number] = [p.x + (id === 'COM' ? 5 : -5), Math.max(p.y + 7, def.dimensions.height + 14) + 2 * i, p.z];
+        return <group key={id}>
+          <Line points={[[p.x, p.y, p.z], end]} color={color} lineWidth={2.5} raycast={() => null} />
+          <Html portal={labelPortal} position={end} center zIndexRange={[17000000, 16800000]} style={{ pointerEvents: 'none' }}>
+            <span data-probe-3d={id} className="probe-tag" style={{ background: color }}>{id === 'COM' ? '−' : id}</span>
+          </Html>
+        </group>;
+      })}
       {board && <BoardSockets pins={def.pins}
         pending={pendingWireStart?.instanceId === instance.id ? pendingWireStart.pinId : undefined}
         onConnect={(pinId) => {
@@ -717,51 +786,85 @@ function CameraAutoFitter({
   controlsRef,
   fitTrigger,
   preset,
+  motionReach,
 }: {
   controlsRef: React.RefObject<OrbitControlsImpl | null>;
   fitTrigger: number;
   preset: CameraPreset;
+  motionReach: number;
 }) {
-  const { camera } = useThree();
+  const gl = useThree((state) => state.gl);
   const circuit = useCircuitStore((s) => s.circuit);
   const library = useCircuitStore((s) => s.library);
   const fitViewNonce = useCircuitStore((s) => s.fitViewNonce);
+  const issue = useCircuitStore(focusedIssue);
+  const location = useMemo(() => issue && locateIssue(issue.target, circuit, library), [issue, circuit, library]);
+  const portal = useMemo(() => ({ current: gl.domElement.parentElement! }), [gl]);
 
-  const fitCamera = useCallback(() => {
+  // Reserve space for the test stop and loose string without moving the
+  // camera whenever a fixture is switched on or the string goes taut.
+  const fixtures = useMemo(() => circuit.instances.some((part) =>
+    part.properties?.physics?.enabled && library[part.componentId]?.model3D.servoRig), [circuit.instances, library]);
+  const lastFit = useRef({ nonce: -1, trigger: -1, width: 0, height: 0, fixtures, manual: false });
+  useEffect(() => {
+    const controls = controlsRef.current;
+    const manual = () => { lastFit.current.manual = true; };
+    controls?.addEventListener('start', manual);
+    return () => controls?.removeEventListener('start', manual);
+  }, [controlsRef]);
+
+  // Fit before the first draw at the new aspect ratio. Scheduling a separate
+  // animation frame briefly cropped both ends when closing the serial dock.
+  useFrame(({ camera, size: { width, height } }) => {
+    const last = lastFit.current;
+    const jump = last.nonce !== fitViewNonce;
+    const resizeRig = motionReach && !last.manual && (last.width !== width || last.height !== height || last.fixtures !== fixtures);
+    if (!jump && !resizeRig && last.trigger === fitTrigger) return;
+    const controls = controlsRef.current;
+    if (!controls || !(camera instanceof THREE.PerspectiveCamera) || !width || !height) return;
+    lastFit.current = { nonce: fitViewNonce, trigger: fitTrigger, width, height, fixtures, manual: false };
+    const focus = jump || resizeRig || preset === 'top' ? location : null;
     const bounds = getCircuitBounds2D(circuit.instances, library);
     const pad = 22;
-    const cx = (bounds.minX + bounds.maxX) / 2;
-    const cz = (bounds.minY + bounds.maxY) / 2;
+    const sideView = !focus && motionReach > 0 && preset === 'fit';
+    const cx = focus?.x ?? (bounds.minX + bounds.maxX) / 2;
+    const cy = focus?.z ?? (sideView ? motionReach * 0.3 : 3);
+    const cz = focus?.y ?? (bounds.minY + bounds.maxY) / 2;
     const spanX = Math.max(85, bounds.maxX - bounds.minX + pad * 2);
     const spanZ = Math.max(70, bounds.maxY - bounds.minY + pad * 2);
-    const radius = Math.hypot(spanX, spanZ) * 0.54;
 
-    const persp = camera as THREE.PerspectiveCamera;
-    const fovRad = ((persp.fov || 40) * Math.PI) / 180;
-    const dist = Math.max(95, Math.min(360, (radius / Math.tan(fovRad / 2)) * 1.04));
+    const aspect = width / height;
+    // Frame the rig's reach rather than its current pose. A low viewing angle
+    // keeps the hinge faces visible as the links rise off the workbench.
+    const radius = focus ? focus.span / (2 * Math.min(1, aspect))
+      : motionReach ? Math.max(((fixtures ? spanX : bounds.maxX - bounds.minX) + 12) / aspect,
+        sideView ? motionReach + (bounds.maxY - bounds.minY) * 0.36 : spanZ) / 2
+      : Math.hypot(spanX, spanZ) * 0.54;
+    const fovRad = THREE.MathUtils.degToRad(camera.fov);
+    const distance = (radius / Math.tan(fovRad / 2)) * 1.04;
+    const dist = Math.max(95, motionReach ? distance : Math.min(360, distance));
+    controls.maxDistance = motionReach ? Math.max(1100, dist * 1.4) : 460;
+    camera.far = Math.max(1500, controls.maxDistance * 1.5);
 
     if (preset === 'top') {
-      camera.position.set(cx, dist * 1.08, cz + 4);
+      camera.position.set(cx, cy - 3 + dist * 1.08, cz + 4);
+    } else if (sideView) {
+      camera.position.set(cx + dist * 0.12, cy + dist * 0.36, cz + dist * 0.93);
     } else {
-      camera.position.set(cx + dist * 0.14, dist * 0.76, cz + dist * 0.8);
+      camera.position.set(cx + dist * 0.14, cy - 3 + dist * 0.76, cz + dist * 0.8);
     }
-    camera.lookAt(cx, 3, cz);
+    camera.lookAt(cx, cy, cz);
     camera.updateProjectionMatrix();
 
-    if (controlsRef.current) {
-      controlsRef.current.target.set(cx, 3, cz);
-      controlsRef.current.update();
-    }
-  }, [camera, circuit.instances, controlsRef, library, preset]);
+    controls.target.set(cx, cy, cz);
+    controls.update();
+  });
 
-  useEffect(() => {
-    const id = window.requestAnimationFrame(() => {
-      fitCamera();
-    });
-    return () => window.cancelAnimationFrame(id);
-  }, [fitViewNonce, fitTrigger, preset, fitCamera]);
-
-  return null;
+  return issue && location && (
+    <Html portal={portal} center position={[location.x, location.z, location.y]} style={{ pointerEvents: 'none' }}>
+      <IssueMarker data-check-target={issue.code} className={`check-${issue.severity}`} size={36} />
+    </Html>
+  );
 }
 
 function Scene3D({
@@ -780,7 +883,8 @@ function Scene3D({
   const circuit = useCircuitStore((s) => s.circuit);
   const library = useCircuitStore((s) => s.library);
   const theme = useCircuitStore((s) => s.theme);
-  const selectedWireId = useCircuitStore((s) => s.selectedWireId);
+  const selectedWireIds = useCircuitStore((s) => s.selectedWireIds);
+  const selectedWires = useMemo(() => new Set(selectedWireIds), [selectedWireIds]);
   const simulationRunning = useCircuitStore((s) => s.simulationRunning);
   const simulationPaused = useCircuitStore((s) => s.simulationPaused);
   const simulationActive = simulationRunning || simulationPaused;
@@ -810,6 +914,12 @@ function Scene3D({
     () => routeCircuitWires(circuit.instances, circuit.wires, library),
     [circuit.instances, circuit.wires, library]
   );
+  const motionReach = useMemo(() => circuit.instances.reduce((reach, instance) => {
+    const def = library[instance.componentId];
+    if (!def?.model3D.servoRig) return reach;
+    const { width, height, depth } = def.dimensions;
+    return Math.max(reach, instance.position.z + Math.max(width, height, depth));
+  }, 0), [circuit.instances, library]);
   const jumperHeight = circuit.instances.reduce((height, instance) => {
     const def = library[instance.componentId];
     return def?.model3D.builtinType === 'breadboard'
@@ -1026,6 +1136,7 @@ function Scene3D({
         controlsRef={controlsRef}
         fitTrigger={fitTrigger}
         preset={preset}
+        motionReach={motionReach}
       />
 
       <OrbitControls
@@ -1036,7 +1147,6 @@ function Scene3D({
         dampingFactor={0.08}
         maxPolarAngle={Math.PI / 2 - 0.04}
         minDistance={25}
-        maxDistance={460}
       />
 
       {/* Workbench Ground Plane for shadows, raycast dragging, and empty-space deselection */}
@@ -1106,7 +1216,6 @@ function Scene3D({
           }
           if (e.delta > 4) return;
           selectInstance(null);
-          selectWire(null);
         }}
       >
         <planeGeometry args={[1200, 1200]} />
@@ -1161,11 +1270,11 @@ function Scene3D({
             laneY={jumperHeight + (idx % 5) * 0.6}
             color={wire.color}
             isLight={isLight}
-            selected={selectedWireId === wire.id}
+            selected={selectedWires.has(wire.id)}
             energized={Boolean(wireSim?.energized)}
             dimmed={isBeingDragged}
             onEntityPointerDown={markEntityPointerDown}
-            onSelect={() => selectWire(wire.id)}
+            onSelect={(toggle) => selectWire(wire.id, toggle)}
             onWireHoverChange={handleWireHoverChange}
             onStartWireDrag={handleStartWireDrag}
           />

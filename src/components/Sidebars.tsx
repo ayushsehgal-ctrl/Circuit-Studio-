@@ -1,22 +1,37 @@
-import { useRef } from 'react';
-import { exportComponentToCsc } from '../formats/csc';
+import { useRef, useState } from 'react';
+import { PartParameters } from './PartParameters';
+import { JointLoad, PhysicsControls } from './PhysicsControls';
+import { saveComponentCsc } from '../utils/projectFiles';
 import { BLINK_SAMPLE_HEX, STAGE3_DEMO_HEX } from '../simulation/avrSampleHex';
+import type { ComponentSimResult } from '../simulation/dcSolver';
+import { supportsPhysics } from '../simulation/mechanics/settings';
+import { servoRigFor } from '../simulation/servo';
 import { useCircuitStore } from '../store/useCircuitStore';
+import { shortcutLabel, shortcutTitle, useShortcuts } from '../store/useShortcuts';
 import type { ComponentDefinition } from '../types/circuit';
-import { downloadUint8Array } from '../utils/download';
-import { formatWireEndpoints, getWireDisplayLabel } from '../utils/wiringRules';
+import type { PartPanel } from '../utils/commands';
+import { formatWireEndpoints, getWireDisplayLabel, hasPartConnections } from '../utils/wiringRules';
 import { ChevronLeftIcon, ChevronRightIcon } from './Icons';
+import { NetPanel } from './NetPanel';
+import { SelectionPanel } from './SelectionPanel';
+import { BlockLibrary } from './BlockLibrary';
+import { ChecksPanel } from './ChecksPanel';
+import { useTutorialHint } from './tutorialHint';
 
 export function LibrarySidebar({
+  openPart,
   onOpenImportCsc,
   onOpenImportModel,
 }: {
+  openPart: (panel: PartPanel) => void;
   onOpenImportCsc: () => void;
   onOpenImportModel: () => void;
 }) {
   const library = useCircuitStore((s) => s.library);
   const assets = useCircuitStore((s) => s.assets);
   const libraryOpen = useCircuitStore((s) => s.libraryOpen);
+  const libraryTab = useCircuitStore((s) => s.libraryTab);
+  const setLibraryTab = useCircuitStore((s) => s.setLibraryTab);
   const toggleLibrary = useCircuitStore((s) => s.toggleLibrary);
   const addInstance = useCircuitStore((s) => s.addInstance);
   const removeComponentFromLibrary = useCircuitStore((s) => s.removeComponentFromLibrary);
@@ -25,6 +40,12 @@ export function LibrarySidebar({
   const setStatus = useCircuitStore((s) => s.setStatus);
 
   const items = Object.values(library);
+  const [query, setQuery] = useState('');
+  const terms = query.trim().toLowerCase().split(/\s+/);
+  const matches = items.filter((def) => {
+    const words = [def.name, def.category, def.id, def.description, def.manufacturer, def.partNumber].join(' ').toLowerCase();
+    return terms.every((term) => words.includes(term));
+  });
 
   if (!libraryOpen) {
     return (
@@ -45,19 +66,8 @@ export function LibrarySidebar({
   async function handleExportCsc(def: ComponentDefinition) {
     try {
       const asset = def.model3D.assetId ? assets[def.model3D.assetId] : undefined;
-      const bytes = await exportComponentToCsc(def, asset);
-      const safeName = def.name.replace(/[^a-zA-Z0-9_-]/g, '_');
-      if (window.electronAPI) {
-        const saved = await window.electronAPI.saveCscDialog({
-          suggestedName: `${safeName}.csc`,
-          data: bytes,
-        });
-        if (!saved) return;
-        setStatus({ type: 'success', text: `Exported "${saved.name}".` });
-        return;
-      }
-      downloadUint8Array(bytes, `${safeName}.csc`);
-      setStatus({ type: 'success', text: `Exported "${safeName}.csc".` });
+      const saved = await saveComponentCsc(def, asset);
+      if (saved) setStatus({ type: 'success', text: `Exported "${saved}".` });
     } catch (err) {
       setStatus({
         type: 'error',
@@ -68,8 +78,11 @@ export function LibrarySidebar({
 
   return (
     <aside className="sidebar left-sidebar">
-      <div className="sidebar-header">
-        <span>Library ({items.length})</span>
+      <div className="sidebar-header inspector-header">
+        <div className="drawing-switch" role="group" aria-label="Library">
+          <button aria-pressed={libraryTab === 'parts'} onClick={() => setLibraryTab('parts')}>Parts ({items.length})</button>
+          <button aria-pressed={libraryTab === 'blocks'} onClick={() => setLibraryTab('blocks')}>Blocks</button>
+        </div>
         <button
           className="sidebar-collapse-btn"
           onClick={toggleLibrary}
@@ -80,13 +93,20 @@ export function LibrarySidebar({
         </button>
       </div>
 
+      {libraryTab === 'blocks' ? <BlockLibrary /> : <>
       <div className="sidebar-actions">
-        <button className="btn small secondary full-width" onClick={onOpenImportModel}>
-          + 3D Model (.glb/.obj/.stl)
+        <button className="btn small secondary full-width" onClick={() => openPart({ mode: 'edit' })}>
+          + New component
+        </button>
+        <button className="btn small secondary full-width" onClick={onOpenImportModel}
+          title="GLB with optional servo joint JSON, glTF, OBJ or STL">
+          + 3D Model / Servo Rig
         </button>
         <button className="btn small secondary full-width" onClick={onOpenImportCsc}>
           + Component (.csc)
         </button>
+        <input className="part-search" type="search" placeholder="Search parts…" aria-label="Search parts"
+          value={query} onChange={(e) => setQuery(e.target.value)} />
       </div>
 
       <div className="library-list">
@@ -100,17 +120,21 @@ export function LibrarySidebar({
               Restore Starter Parts
             </button>
           </div>
+        ) : !matches.length ? (
+          <div className="empty-state">No matches. <button className="btn tiny secondary" onClick={() => setQuery('')}>Clear search</button></div>
         ) : (
-          items.map((def) => (
+          matches.map((def) => (
             <div key={def.id} className="library-item">
               <div className="library-item-info">
                 <div className="library-item-name">{def.name}</div>
                 <div className="library-item-meta">
                   {def.category} · {def.pins.length} pins
+                  {def.model3D.builtinType === 'esp32' && ' · wiring only'}
                   {def.model3D.kind === 'mesh' ? ` · ${def.model3D.format?.toUpperCase()}` : ''}
+                  {def.model3D.servoRig && ` · ${def.model3D.servoRig.joints.length} joints`}
                 </div>
               </div>
-              <div className="library-item-btns">
+              <div className="library-item-btns library-item-actions">
                 <button
                   className="btn tiny primary"
                   onClick={() => addInstance(def.id)}
@@ -118,6 +142,10 @@ export function LibrarySidebar({
                 >
                   Place
                 </button>
+                <button className="btn tiny secondary" title={`Datasheet & pinout · ${def.name}`}
+                  onClick={() => openPart({ mode: 'datasheet', partId: def.id })}>Pinout</button>
+                <button className="btn tiny secondary" title={def.isBuiltin ? 'Edit a copy' : 'Edit component'}
+                  onClick={() => openPart({ mode: 'edit', partId: def.id })}>Edit</button>
                 <button
                   className="btn tiny secondary"
                   onClick={() => handleExportCsc(def)}
@@ -148,17 +176,62 @@ export function LibrarySidebar({
           Restore Starters
         </button>
       </div>
+      </>}
     </aside>
   );
 }
 
-export function InspectorSidebar() {
+function ServoReadout({ def, sim }: { def: ComponentDefinition; sim?: ComponentSimResult }) {
+  const rig = servoRigFor(def);
+  if (!rig) return null;
+  return (
+    <div className="inspector-section servo-readout">
+      <h4>Servo joints {sim && <span>{sim.voltageV.toFixed(1)} V</span>}</h4>
+      {rig.joints.map(({ node, servoPin, minDeg, maxDeg }, index) => {
+        const reading = sim?.servoJoints?.[index];
+        const joint = sim?.motion?.joints[index];
+        const angle = joint?.angleDeg ?? reading?.angleDeg;
+        const text = angle !== undefined ? `${Number(angle.toFixed(1))}°` : undefined;
+        const limited = reading && reading.angleDeg !== reading.commandDeg;
+        const signal = def.pins.find((pin) => pin.id === servoPin)?.name;
+        return (
+          <div className={`servo-joint${limited ? ' limited' : ''}`} key={node}>
+            <div>
+              <span><code>{signal}</code> {node}</span>
+              <strong title={joint && 'Actual angle'}>{text ?? '—'}</strong>
+            </div>
+            <meter aria-label={`${node} angle`} min={minDeg} max={maxDeg}
+              aria-valuetext={text ?? (sim ? 'No signal' : 'Idle')}
+              value={angle ?? minDeg} />
+            <div className="servo-detail">
+              <span title={reading ? `${reading.pulseUs} µs` : undefined}>
+                {reading ? `${reading.source} sent ${reading.commandDeg}°` : sim ? 'No signal' : 'Idle'}
+              </span>
+              <span>{limited && 'Limit · '}{minDeg}–{maxDeg}°</span>
+            </div>
+            {joint && <JointLoad joint={joint} state={!reading ? 'Free' : Math.abs(reading.angleDeg - joint.angleDeg) < 1 ? 'Holding' : 'Driving'} />}
+          </div>
+        );
+      })}
+      {!sim && <span className="muted">Run to see live angles.</span>}
+      {sim && !sim.servoJoints?.some(Boolean) && <span className="check-warning">{sim.statusText}</span>}
+    </div>
+  );
+}
+
+export function InspectorSidebar({ openPart }: { openPart: (panel: PartPanel) => void }) {
+  const { highlight } = useTutorialHint();
+  const keys = useShortcuts((s) => s.keys);
   const circuit = useCircuitStore((s) => s.circuit);
   const library = useCircuitStore((s) => s.library);
   const inspectorOpen = useCircuitStore((s) => s.inspectorOpen);
+  const inspectorTab = useCircuitStore((s) => s.inspectorTab);
+  const setInspectorTab = useCircuitStore((s) => s.setInspectorTab);
+  const inspectNet = useCircuitStore((s) => s.inspectNet);
   const toggleInspector = useCircuitStore((s) => s.toggleInspector);
   const selectedInstanceId = useCircuitStore((s) => s.selectedInstanceId);
   const selectedWireId = useCircuitStore((s) => s.selectedWireId);
+  const multi = useCircuitStore((s) => s.selectedInstanceIds.length + s.selectedWireIds.length > 1);
   const simulationRunning = useCircuitStore((s) => s.simulationRunning);
   const simulationPaused = useCircuitStore((s) => s.simulationPaused);
   const simulationActive = simulationRunning || simulationPaused;
@@ -191,6 +264,8 @@ export function InspectorSidebar() {
     simulationActive && selectedWire
       ? simulationResult?.wires[selectedWire.id]
       : undefined;
+  const hasLedResistor = selectedDef?.model3D.builtinType === 'led' && !!selectedInstance?.properties?.seriesResistanceOhm;
+  const junction = hasLedResistor ? selectedSim?.ledJunction : undefined;
 
   const isBattery =
     selectedDef?.model3D.builtinType === 'battery' ||
@@ -256,8 +331,12 @@ export function InspectorSidebar() {
 
   return (
     <aside className="sidebar right-sidebar">
-      <div className="sidebar-header">
-        <span>Properties</span>
+      <div className="sidebar-header inspector-header">
+        <div className="drawing-switch" role="group" aria-label="Inspector">
+          <button aria-pressed={inspectorTab === 'properties'} onClick={() => setInspectorTab('properties')}>Properties</button>
+          <button aria-pressed={inspectorTab === 'nets'} title={shortcutTitle(keys, 'nets')} onClick={() => setInspectorTab('nets')}>Nets</button>
+          <button aria-pressed={inspectorTab === 'checks'} title={shortcutTitle(keys, 'checks')} onClick={() => setInspectorTab('checks')}>Checks</button>
+        </div>
         <button
           className="sidebar-collapse-btn"
           onClick={toggleInspector}
@@ -268,13 +347,25 @@ export function InspectorSidebar() {
         </button>
       </div>
 
+      {inspectorTab === 'checks' ? <ChecksPanel /> : inspectorTab === 'nets' ? <NetPanel /> : (
       <div className="inspector-body">
-        {selectedInstance && selectedDef ? (
+        {multi ? <SelectionPanel /> : selectedInstance && selectedDef ? (
           <>
             <div className="inspector-section">
               <h3>{selectedDef.name}</h3>
               <p className="muted">{selectedDef.description}</p>
+              <div className="library-item-actions">
+                <button className="btn small secondary" onClick={() => openPart({ mode: 'datasheet', partId: selectedDef.id })}>Datasheet & pinout</button>
+                <button className="btn small secondary" onClick={() => openPart({ mode: 'edit', partId: selectedDef.id })}>
+                  {selectedDef.isBuiltin ? 'Edit copy' : 'Edit part'}
+                </button>
+              </div>
             </div>
+
+            <ServoReadout def={selectedDef} sim={selectedSim} />
+            {supportsPhysics(selectedDef) && <PhysicsControls key={`motion-${selectedInstance.id}`}
+              def={selectedDef} instance={selectedInstance} sim={selectedSim} />}
+            <PartParameters key={selectedInstance.id} kind={selectedDef.model3D.builtinType} instance={selectedInstance} />
 
             <div className="inspector-section">
               <div className="form-row">
@@ -347,16 +438,11 @@ export function InspectorSidebar() {
                 </div>
               </div>
 
-              {selectedDef.pins.length === 2 &&
-                circuit.wires.some(
-                  (w) =>
-                    w.from.instanceId === selectedInstance.id ||
-                    w.to.instanceId === selectedInstance.id
-                ) && (
+              {selectedDef.pins.length === 2 && hasPartConnections(circuit, selectedInstance.id) && (
                   <button
                     className="btn small secondary full-width"
                     onClick={() => swapPartWireDirection(selectedInstance.id)}
-                    title="Swap the wires connected to this two-pin part's pins"
+                    title="Swap the wires and net labels on this part's two pins"
                   >
                     Swap Wire Direction ⇄
                   </button>
@@ -392,10 +478,12 @@ export function InspectorSidebar() {
                 )}
                 {isResistor && (
                   <div className="form-row">
-                    <label>Resistance (Ω)</label>
+                    <label htmlFor="resistor-value">Resistance (Ω)</label>
                     <input
+                      id="resistor-value"
+                      {...highlight('resistance', selectedInstance.id)}
                       type="number"
-                      step="10"
+                      step="any"
                       min="1"
                       max="10000000"
                       value={
@@ -424,9 +512,10 @@ export function InspectorSidebar() {
 
             {isArduino && (
               <div className="inspector-section">
-                <h4>Arduino IDE & Firmware</h4>
-                <button
-                  className="btn small primary full-width"
+                  <h4>Arduino IDE & Firmware</h4>
+                  <button
+                    {...highlight('ide', selectedInstance.id)}
+                    className="btn small primary full-width"
                   onClick={() => openArduinoIde(selectedInstance.id)}
                   title="Open the built-in Arduino IDE workspace for this board"
                 >
@@ -500,17 +589,21 @@ export function InspectorSidebar() {
               </div>
             )}
 
-            {selectedSim && (
+            {selectedSim && !servoRigFor(selectedDef) && (
               <div className={`inspector-section ${selectedSim.limitExceeded ? 'sim-card-warn' : 'sim-card'}`}>
-                <h4>DC Simulation Readout</h4>
+                <h4>Simulation Readout</h4>
                 {!selectedSim.simulated ? (
-                  <div className="muted">Not simulated (no DC model for this custom part).</div>
+                  <div className="muted">{selectedSim.kind === 'esp32' ? 'Wiring only' : 'Not simulated (no DC model for this custom part).'}</div>
                 ) : (
                   <div className="meta-kv">
                     <div>Status: <strong>{selectedSim.statusText}</strong></div>
-                    <div>Voltage: {selectedSim.voltageV.toFixed(2)} V</div>
+                    <div>{junction ? 'Terminal voltage' : 'Voltage'}: {selectedSim.voltageV.toFixed(2)} V</div>
                     <div>Current: {(selectedSim.currentA * 1000).toFixed(2)} mA</div>
-                    <div>Power: {(selectedSim.powerW * 1000).toFixed(1)} mW</div>
+                    <div>{junction ? 'Total power' : 'Power'}: {(selectedSim.powerW * 1000).toFixed(1)} mW</div>
+                    {junction && <>
+                      <div>LED: {junction.voltageV.toFixed(2)} V · {(junction.powerW * 1000).toFixed(1)} mW</div>
+                      <div>Resistor: {(selectedSim.voltageV - junction.voltageV).toFixed(2)} V · {((selectedSim.powerW - junction.powerW) * 1000).toFixed(1)} mW</div>
+                    </>}
                     {selectedSim.motorRpm !== undefined && (
                       <div>Speed: {selectedSim.motorRpm} RPM</div>
                     )}
@@ -536,7 +629,7 @@ export function InspectorSidebar() {
             )}
 
             <div className="inspector-section">
-              <h4>Electrical Limits</h4>
+              <h4>{hasLedResistor ? 'LED limits' : 'Electrical Limits'}</h4>
               <div className="meta-kv">
                 {selectedDef.electricalLimits.maxVoltageV !== undefined && (
                   <div>Max Voltage: {selectedDef.electricalLimits.maxVoltageV} V</div>
@@ -544,8 +637,11 @@ export function InspectorSidebar() {
                 {selectedDef.electricalLimits.maxCurrentMa !== undefined && (
                   <div>Max Current: {selectedDef.electricalLimits.maxCurrentMa} mA</div>
                 )}
+                {selectedDef.electricalLimits.powerRatingMw !== undefined && (
+                  <div>Power Rating: {selectedDef.electricalLimits.powerRatingMw} mW</div>
+                )}
                 {selectedDef.electricalLimits.resistanceOhm !== undefined && (
-                  <div>Resistance: {selectedDef.electricalLimits.resistanceOhm} Ω</div>
+                  <div>Resistance: {selectedInstance.properties?.resistanceOhm ?? selectedDef.electricalLimits.resistanceOhm} Ω</div>
                 )}
                 {selectedDef.electricalLimits.notes && (
                   <div className="muted">{selectedDef.electricalLimits.notes}</div>
@@ -557,9 +653,10 @@ export function InspectorSidebar() {
               <h4>Pins ({selectedDef.pins.length})</h4>
               <div className="pin-chips">
                 {selectedDef.pins.map((p) => (
-                  <span key={p.id} className="pin-chip">
+                  <button key={p.id} className="pin-chip" title={`Label ${p.name} or connect to a bus`}
+                    onClick={() => inspectNet({ instanceId: selectedInstance.id, pinId: p.id })}>
                     {p.name} <em>({p.type})</em>
-                  </span>
+                  </button>
                 ))}
               </div>
             </div>
@@ -583,6 +680,7 @@ export function InspectorSidebar() {
                 <div>Node Voltage: <strong>{selectedWireSim.voltageV.toFixed(2)} V</strong></div>
               </div>
             )}
+            <button className="btn small secondary" onClick={() => inspectNet({ wireId: selectedWire.id })}>Net label / bus</button>
             <button
               className="btn small danger full-width"
               onClick={() => deleteWire(selectedWire.id)}
@@ -594,7 +692,7 @@ export function InspectorSidebar() {
           <div className="empty-state">
             <p>Nothing selected.</p>
             <p className="muted">
-              Click any component or wire in 2D or 3D to inspect, move, rotate, or delete it. Double-click a switch to toggle it.
+              Shift-click parts or wires to multi-select. In 2D, drag a box to select or {shortcutLabel('Alt')}-drag to pan. Double-click a switch to toggle it.
             </p>
             <div className="stats-box">
               <div>Components: {circuit.instances.length}</div>
@@ -621,7 +719,7 @@ export function InspectorSidebar() {
             )}
           </div>
         )}
-      </div>
+      </div>)}
     </aside>
   );
 }

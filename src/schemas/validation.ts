@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { FootprintSchema, PcbLayoutSchema } from '../pcb/model';
+import { ranges } from '../simulation/mechanics/settings';
 import { MAX_BUSES, MAX_BUS_WIDTH, MAX_NET_LABELS, NAME_PATTERN, netMetadataError } from '../utils/nets';
 import { MAX_FQBN_LENGTH } from '../../shared/arduinoBoard.mjs';
 import { MAX_SKETCH_FILE_BYTES, MAX_SKETCH_FILES, sketchFilesError } from '../../shared/arduinoSketch.mjs';
@@ -75,8 +77,23 @@ export const ComponentCategorySchema = z.enum([
 export const BuiltinComponentTypeSchema = z.enum([
   'breadboard',
   'arduino-uno',
+  'esp32',
+  'servo',
+  'relay',
+  'motor-driver',
+  'display',
+  'button',
+  'potentiometer',
+  'temperature-sensor',
+  'light-sensor',
+  'distance-sensor',
   'led',
   'resistor',
+  'capacitor',
+  'diode',
+  'transistor',
+  'signal-generator',
+  'bench-supply',
   'dc-motor',
   'battery',
   'switch',
@@ -99,6 +116,7 @@ export const PinDefinitionSchema = z.object({
   id: z.string().min(1).max(64),
   name: z.string().min(1).max(64),
   type: PinTypeSchema,
+  description: z.string().max(300).optional(),
   position2D: Vec2Schema,
   position3D: Vec3Schema,
 });
@@ -124,6 +142,20 @@ export const Symbol2DDefinitionSchema = z.object({
   svgContent: z.string().max(500_000).optional(),
 });
 
+export const ServoRigSchema = z.object({
+  powerPin: PinDefinitionSchema.shape.id,
+  groundPin: PinDefinitionSchema.shape.id,
+  joints: z.array(z.object({
+    node: z.string().trim().min(1).max(128),
+    servoPin: PinDefinitionSchema.shape.id,
+    axis: Vec3Schema.refine(({ x, y, z }) => Math.abs(Math.hypot(x, y, z) - 1) < 0.001,
+      'Use a unit vector for the local hinge axis.'),
+    minDeg: z.number().min(0),
+    maxDeg: z.number().max(180),
+  }).refine((joint) => joint.minDeg < joint.maxDeg, 'The lower stop must precede the upper stop.'))
+    .min(1).max(16),
+});
+
 export const Model3DDefinitionSchema = z.object({
   kind: z.enum(['builtin', 'mesh']),
   builtinType: BuiltinComponentTypeSchema.optional(),
@@ -131,6 +163,7 @@ export const Model3DDefinitionSchema = z.object({
   fileName: z.string().max(255).optional(),
   companionFiles: z.record(z.string().min(1).max(255), z.string().min(1).max(255)).optional(),
   assetId: z.string().max(128).optional(),
+  servoRig: ServoRigSchema.optional(),
   scale: z.number().finite().positive().max(10000),
   rotation: Vec3Schema,
   offset: Vec3Schema,
@@ -142,19 +175,70 @@ export const ComponentDefinitionSchema = z.object({
   name: z.string().min(1).max(120),
   category: ComponentCategorySchema,
   description: z.string().max(1000).optional(),
+  manufacturer: z.string().max(120).optional(),
+  partNumber: z.string().max(120).optional(),
+  datasheetUrl: z.string().max(2048).refine((value) => {
+    if (!URL.canParse(value)) return false;
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password;
+  }, 'Enter an HTTPS datasheet link.').optional(),
   dimensions: ComponentDimensionsSchema,
   electricalLimits: ElectricalLimitsSchema,
   pins: z.array(PinDefinitionSchema).max(256),
   symbol2D: Symbol2DDefinitionSchema,
   model3D: Model3DDefinitionSchema,
+  footprint: FootprintSchema.optional(),
   isBuiltin: z.boolean().optional(),
+}).superRefine(({ model3D, symbol2D, pins }, ctx) => {
+  const rig = model3D.servoRig;
+  if (!rig) return;
+  const report = (message: string) => ctx.addIssue({ code: 'custom', path: ['model3D', 'servoRig'], message });
+  if (model3D.kind !== 'mesh' || model3D.format !== 'glb' || model3D.builtinType || symbol2D.builtinType) {
+    report('Servo joints require a custom GLB model.');
+  }
+  const types = new Map(pins.map((p) => [p.id, p.type]));
+  if (types.size !== pins.length || types.get(rig.powerPin) !== 'power' || types.get(rig.groundPin) !== 'ground') {
+    report('Use unique pin IDs and identify the power and ground pins.');
+  }
+  const nodes = new Set<string>();
+  for (const { node, servoPin } of rig.joints) {
+    if (nodes.has(node)) report(`Duplicate hinge node: ${node}.`);
+    nodes.add(node);
+    if (types.get(servoPin) !== 'pwm' && types.get(servoPin) !== 'digital') {
+      report(`Joint ${node} needs a digital or PWM signal pin: ${servoPin}.`);
+    }
+  }
 });
 
 export const MAX_HEX_FILE_BYTES = 512 * 1024; // 512 KB max Intel HEX text
 
+const bounded = ({ min, max }: { min: number; max: number }) => z.number().min(min).max(max).optional();
+
 export const ComponentInstancePropertiesSchema = z.object({
+  physics: z.object({
+    enabled: z.boolean(), gravity: z.boolean().optional(), friction: bounded(ranges.friction),
+    torqueMNm: bounded(ranges.torqueMNm), loadMNm: bounded(ranges.loadMNm), payloadG: bounded(ranges.payloadG),
+    testStop: z.boolean().optional(), stringEnabled: z.boolean().optional(), stringLengthMm: bounded(ranges.stringLengthMm),
+  }).optional(),
   voltageV: z.number().finite().positive().max(1000).optional(),
   resistanceOhm: z.number().finite().positive().max(1e9).optional(),
+  wiperPercent: z.number().min(0).max(100).optional(),
+  temperatureC: z.number().min(-40).max(125).optional(),
+  illuminanceLux: z.number().min(0).max(100000).optional(),
+  distanceCm: z.number().min(2).max(300).optional(),
+  capacitanceUf: z.number().min(0.001).max(1e6).optional(),
+  forwardVoltageV: z.number().min(0.05).max(5).optional(),
+  seriesResistanceOhm: z.number().min(0).max(1e6).optional(),
+  polarity: z.enum(['npn', 'pnp']).optional(),
+  gain: z.number().min(1).max(1000).optional(),
+  outputEnabled: z.boolean().optional(),
+  setVoltageV: z.number().min(0).max(30).optional(),
+  currentLimitMa: z.number().min(1).max(5000).optional(),
+  waveform: z.enum(['sine', 'square', 'triangle']).optional(),
+  frequencyHz: z.number().min(0.1).max(1000).optional(),
+  amplitudeV: z.number().min(0).max(10).optional(),
+  offsetV: z.number().min(-10).max(10).optional(),
+  dutyPercent: z.number().min(1).max(99).optional(),
   closed: z.boolean().optional(),
   firmwareHex: z.string().max(MAX_HEX_FILE_BYTES).optional(),
   firmwareFileName: z.string().min(1).max(255).optional(),
@@ -181,6 +265,7 @@ export const ComponentInstanceSchema = z.object({
   id: z.string().min(1).max(128),
   componentId: z.string().min(1).max(128),
   label: z.string().min(1).max(64),
+  groupId: z.string().min(1).max(128).optional(),
   position: Vec3Schema,
   rotationDeg: z.number().finite(),
   properties: ComponentInstancePropertiesSchema.optional(),
@@ -200,9 +285,22 @@ export const WireSchema = z.object({
   waypoints: z.array(Vec2Schema).max(64).optional(),
 });
 
+export const MAX_PARTS = 2000;
+export const MAX_WIRES = 5000;
+
+export const BomPricingSchema = z.object({
+  currency: z.string().regex(/^[A-Z]{3}$/),
+  prices: z.array(z.object({
+    componentId: z.string().min(1).max(128), value: z.string().max(120), footprint: z.string().max(180),
+    units: z.number().int().min(0).max(9_999_999_999),
+  })).max(MAX_PARTS),
+});
+
 export const CircuitDataSchema = z.object({
-  instances: z.array(ComponentInstanceSchema).max(2000),
-  wires: z.array(WireSchema).max(5000),
+  instances: z.array(ComponentInstanceSchema).max(MAX_PARTS),
+  wires: z.array(WireSchema).max(MAX_WIRES),
+  pcb: PcbLayoutSchema.optional(),
+  bom: BomPricingSchema.optional(),
   netLabels: z.array(z.object({
     target: z.union([PinRefSchema, z.object({ wireId: z.string().min(1).max(128) })]),
     name: z.string().min(1).max(44),
@@ -217,9 +315,12 @@ export const CircuitDataSchema = z.object({
   if (error) ctx.addIssue({ code: 'custom', path: ['netLabels'], message: error });
 });
 
+export const ProjectIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,96}$/);
+
 export const ProjectManifestSchema = z.object({
   format: z.literal('circuit-studio-project'),
   schemaVersion: z.literal('1.0.0'),
+  projectId: ProjectIdSchema.optional(),
   name: z.string().min(1).max(120),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),

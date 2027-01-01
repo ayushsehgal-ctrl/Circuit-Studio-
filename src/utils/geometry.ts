@@ -89,18 +89,30 @@ export function generateDefaultSymbolSvg(
   width: number,
   depth: number
 ): string {
-  const safeName = name
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .slice(0, 18);
   const w = Math.max(10, Math.round(width));
   const d = Math.max(10, Math.round(depth));
   const hw = w / 2;
   const hd = d / 2;
-  const fontSize = Math.max(3, Math.min(6, Math.min(w, d) * 0.22));
+  // Fit the label inside the part. Truncate before escaping so an XML entity
+  // or a multi-unit character at the cutoff cannot break the entire symbol.
+  const chars = Array.from(name.trim().replace(/\s+/g, ' '));
+  const label = chars.length > 18 ? `${chars.slice(0, 17).join('')}…` : chars.join('');
+  const maxSize = Math.min(6, d * 0.32);
+  const available = w - 4;
+  const split = label.lastIndexOf(' ', Math.ceil(label.length / 2));
+  const lines = split > 0 && label.length * maxSize * 0.6 > available
+    ? [label.slice(0, split), label.slice(split + 1)] : [label];
+  const lengths = lines.map((line) => Array.from(line).length);
+  const fontSize = Math.min(maxSize, available / (Math.max(1, ...lengths) * 0.6));
+  const text = lines.map((line, i) => {
+    const y = fontSize * (0.35 + (i - (lines.length - 1) / 2) * 1.2);
+    const escaped = line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    // SVG images can round individual glyph advances at small font sizes.
+    const length = lengths[i] * fontSize * 0.6;
+    return `<text x="0" y="${y}" textLength="${length}" lengthAdjust="spacingAndGlyphs">${escaped}</text>`;
+  }).join('');
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${-hw} ${-hd} ${w} ${d}" width="${w}" height="${d}">
   <rect x="${-hw + 0.6}" y="${-hd + 0.6}" width="${w - 1.2}" height="${d - 1.2}" rx="2" fill="#1e293b" stroke="#38bdf8" stroke-width="1"/>
-  <text x="0" y="${fontSize * 0.35}" text-anchor="middle" font-family="sans-serif" font-size="${fontSize}" fill="#e2e8f0">${safeName}</text>
+  <g text-anchor="middle" font-family="monospace" font-size="${fontSize}" fill="#e2e8f0">${text}</g>
 </svg>`;
 }

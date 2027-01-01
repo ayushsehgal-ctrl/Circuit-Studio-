@@ -1,12 +1,71 @@
-import type { ComponentDefinition, ComponentInstance, DrawingMode, PinDefinition, Vec2 } from '../types/circuit';
+import type { CircuitData, ComponentDefinition, ComponentInstance, DrawingMode, PinDefinition, PinType, Vec2, Vec3 } from '../types/circuit';
+import type { IssueTarget } from '../simulation/electricalRules';
 import { classifyComponent } from '../simulation/netlist';
-import { getInstanceObstacle } from './wireRouting';
-import { snapToGrid } from './geometry';
+import { getInstanceObstacle, type RoutedWire } from './wireRouting';
+import { findPin, getPinWorld2D, getPinWorld3D, snapToGrid } from './geometry';
+
+export const PIN_COLORS: Record<PinType, string> = {
+  power: '#dc2626', ground: '#71717a', digital: '#3b82f6', analog: '#8b5cf6',
+  pwm: '#059669', communication: '#d97706', passive: '#a1a1aa',
+};
+
+export function svgToDataUri(svg: string) {
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+/** Slow the indicator by 40× in both views so the four blades remain legible at 3000 RPM. */
+export function motorIndicatorDeg(turns = 0) {
+  return (turns % 40) * (360 / 40);
+}
+
+export interface IssueLocation extends Vec3 {
+  span: number;
+}
+
+/** Resolve the same target in either drawing or on the 3D workbench. A routed
+ * wire has a 2D number badge; in 3D follow it to its physical terminal. */
+export function locateIssue(target: IssueTarget, circuit: CircuitData,
+  library: Record<string, ComponentDefinition>, drawingRoutes?: Record<string, RoutedWire>): IssueLocation | null {
+  if ('wireId' in target) {
+    const badge = drawingRoutes?.[target.wireId]?.labelPos;
+    if (badge) return { ...badge, z: 0, span: 72 };
+    const wire = circuit.wires.find((w) => w.id === target.wireId);
+    if (!wire) return null;
+    const endpoint = [wire.from, wire.to].find(({ instanceId, pinId }) => {
+      const part = circuit.instances.find((p) => p.id === instanceId);
+      return part && findPin(library[part.componentId], pinId);
+    });
+    return locateIssue(endpoint ?? wire.from, circuit, library, drawingRoutes)
+      ?? locateIssue(wire.to, circuit, library, drawingRoutes);
+  }
+  const part = circuit.instances.find((p) => p.id === target.instanceId);
+  if (!part) return null;
+  const def = library[part.componentId];
+  const pin = 'pinId' in target && findPin(def, target.pinId);
+  if (pin) {
+    if (drawingRoutes) return { ...getPinWorld2D(part, pin), z: 0, span: 60 };
+    const point = getPinWorld3D(part, pin);
+    return { x: point.x, y: point.z, z: point.y, span: 60 };
+  }
+  const size = def?.dimensions;
+  return { ...part.position, z: part.position.z + (size?.height ?? 0) / 2,
+    span: size ? Math.max(64, 22 + Math.hypot(size.width, size.depth)) : 64 };
+}
 
 /** A view projection only. The circuit, saved definitions and physical / 3D coordinates stay authoritative. */
 export function schematicDefinition(def: ComponentDefinition): ComponentDefinition {
   const kind = classifyComponent(def);
   if (kind === 'breadboard') return def;
+  if (kind === 'potentiometer') return {
+    ...def, dimensions: { ...def.dimensions, width: 28, depth: 22 },
+    pins: def.pins.map((pin) => ({ ...pin, position2D: pin.id === 'w'
+      ? { x: 0, y: -10 } : { x: pin.id === 'a' ? -12.5 : 12.5, y: 0 } })),
+  };
+  if (kind === 'transistor') return {
+    ...def, dimensions: { ...def.dimensions, width: 25, depth: 20 },
+    pins: def.pins.map((pin) => ({ ...pin, position2D: pin.id === 'base'
+      ? { x: -12.5, y: 0 } : { x: 10, y: pin.id === 'collector' ? -7.5 : 7.5 } })),
+  };
   if (kind !== 'unsupported' && kind !== 'arduino-uno' && def.pins.length === 2) {
     const firstPin = kind === 'led' ? 'anode' : kind === 'battery' || kind === 'dc-motor' ? 'pos' : 'p1';
     const start = def.pins.find((pin) => pin.id === firstPin) ?? def.pins[0];
